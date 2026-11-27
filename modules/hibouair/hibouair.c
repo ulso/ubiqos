@@ -268,16 +268,14 @@ static int hex_digit(char c)
 /**
  * find_payload -- locate the manufacturer data in a JSON line and unpack it.
  *
- * The line looks like {"S":2,"addr":"[1]DA:84:...","data":"0201061BFF5B07..."}.
- * Inside the hex, FF5B07 marks the start of what we want: the AD type followed
- * by the company id. Returns how many bytes were unpacked from the 5B onwards,
- * or 0 if this line is not one of ours.
+ * The line looks like {"S":2,"addr":"[1]DA:84:...","data":"0201061BFF5B07..."},
+ * and d points at its "data" (see data_field). Inside the hex, FF5B07 marks
+ * the start of what we want: the AD type followed by the company id. Returns
+ * how many bytes were unpacked from the 5B onwards, or 0 if this line is not
+ * one of ours.
  */
-static uint32_t find_payload(const char *s, uint8_t *out, uint32_t max)
+static uint32_t find_payload(const char *d, uint8_t *out, uint32_t max)
 {
-    const char *d = strstr(s, "\"data\":\"");
-    if (!d)
-        return 0;
     d += 8;
 
     const char *m = strstr(d, "FF5B07");
@@ -294,6 +292,10 @@ static uint32_t find_payload(const char *s, uint8_t *out, uint32_t max)
         out[n++] = (uint8_t)((hi << 4) | lo);
         m += 2;
     }
+    // The hex ends where the string does, or the line was cut inside it and
+    // what follows belongs to somebody else.
+    if (n < max && *m != '"')
+        return 0;
     return n;
 }
 
@@ -333,10 +335,12 @@ static void remember(const uint8_t *b, uint32_t n, const char *addr)
         e = &sensors[sensor_count++];
         e->board = board;
         e->used = true;
-        uint32_t i = 0;
-        while (i < sizeof(e->addr) - 1 && addr[i]) { e->addr[i] = addr[i]; i++; }
-        e->addr[i] = 0;
     }
+    // Every time, not only the first: a sensor's address is whatever its
+    // latest beacon came from, and one bad line must not stay on the screen.
+    uint32_t i = 0;
+    while (i < sizeof(e->addr) - 1 && addr[i]) { e->addr[i] = addr[i]; i++; }
+    e->addr[i] = 0;
 
     e->type     = b[3];
     e->voc_type = b[25];
@@ -555,14 +559,15 @@ static void redraw(void)
 }
 
 /**
- * take_address -- the sender's address out of the same JSON line, without the
- * [0]/[1] address-type prefix the dongle puts in front of it.
+ * take_address -- the sender's address out of the same JSON object, between
+ * its start s and its "data" at end, without the [0]/[1] address-type prefix
+ * the dongle puts in front of it.
  */
-static void take_address(const char *s, char *out, uint32_t max)
+static void take_address(const char *s, const char *end, char *out, uint32_t max)
 {
     out[0] = 0;
     const char *a = strstr(s, "\"addr\":\"");
-    if (!a)
+    if (!a || a >= end)
         return;
     a += 8;
     if (a[0] == '[' && a[2] == ']')
@@ -574,6 +579,33 @@ static void take_address(const char *s, char *out, uint32_t max)
         i++;
     }
     out[i] = 0;
+}
+
+/**
+ * data_field -- the line's "data", and through obj the start of the JSON object
+ * it is in. A line can hold the head of one advertisement and the whole of the
+ * next: bytes lost on the way, or two programs reading the dongle at once, each
+ * taking half of what it says. Read from the start of the line, the address
+ * would be one sensor's and the readings another's -- 22008C was shown with
+ * 22026A's address that way (27 Nov 2026). So both are taken from the object
+ * that holds the data, and nothing before its brace is looked at.
+ */
+static const char *data_field(const char *s, const char **obj)
+{
+    // The last one: the end of a joined line is the advertisement that came
+    // whole, and the head before it is what was cut.
+    const char *d = 0;
+    for (const char *f = strstr(s, "\"data\":\""); f; f = strstr(f + 1, "\"data\":\""))
+        d = f;
+    if (!d)
+        return 0;
+    const char *o = d;
+    while (o > s && *o != '{')
+        o--;
+    if (*o != '{')
+        return 0;
+    *obj = o;
+    return d;
 }
 
 /**
@@ -598,9 +630,11 @@ static void consume(const uint8_t *p, uint32_t n)
             dongle_quiet = false;
             wakes_unanswered = 0;
             said_no_reset = false;
-            uint32_t got = find_payload(line, payload, sizeof(payload));
+            const char *obj = 0;
+            const char *d = data_field(line, &obj);
+            uint32_t got = d ? find_payload(d, payload, sizeof(payload)) : 0;
             if (got) {
-                take_address(line, addr, sizeof(addr));
+                take_address(obj, d, addr, sizeof(addr));
                 remember(payload, got, addr);
             }
         }
@@ -737,6 +771,23 @@ static void run_hci(bool quiet)
     ubiqos_close(dev);
 }
 
+// How many other processes run this module. The table holds this one too,
+// so one is taken off what is found.
+static uint32_t others_running(void)
+{
+    static const char me[] = "hibouair";
+    uint32_t n = 0;
+    for (uint32_t slot = 0; slot < UBIQOS_PS_SLOTS; slot++) {
+        ubiqos_psinfo_t p;
+        if (ubiqos_psinfo(slot, &p) < 0 || p.state == UBIQOS_PS_ZOMBIE)
+            continue;
+        uint32_t k = 0;
+        while (me[k] && p.name[k] == me[k]) k++;
+        if (!me[k] && !p.name[k]) n++;
+    }
+    return n ? n - 1 : 0;
+}
+
 void module_main(int argc, char **argv)
 {
     if (ubiqos_help(argc, argv,
@@ -758,6 +809,16 @@ void module_main(int argc, char **argv)
     bool quiet = false;
     for (int i = 1; i < argc; i++)
         if (argv[i][0] == '-' && argv[i][1] == 'q' && !argv[i][2]) quiet = true;
+
+    // One reader per dongle. A second one does not see what the first is told:
+    // each read takes what is there, so both get halves of lines, and the
+    // second's ctrl-C stops the scan under the first. The agent's `run
+    // hibouair`, beside the one /sd/startup began, did exactly that.
+    if (others_running() > 0) {
+        printf("hibouair: already running, and that one has the dongle.\n"
+               "Its readings are in %s; 'kill hibouair' stops it.\n", SENSORS_PATH);
+        return;
+    }
 
     int32_t dev = ubiqos_open("/dev/acm");
     if (dev < 0) {
