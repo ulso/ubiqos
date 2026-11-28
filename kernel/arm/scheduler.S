@@ -74,6 +74,17 @@ isr_systick:
 isr_hardfault:
 .thumb_func
 ubiqos_trap_vector:
+    // Where MSP stood on the way in, kept for the fault report and nothing
+    // else. A trap taken in handler mode -- an interrupt handler that faulted
+    // -- has its hardware frame there, not on the process stack that the frame
+    // below is built on, and that frame then holds the interrupted process's
+    // registers. The report printed the process's pc as the fault's: on 28 Nov
+    // 2026 it named ubiqos_print's UART wait, when the fault was in esplink's
+    // UART1 handler. r2 and r3 are the core's to restore, so they are free.
+    mrs     r2, msp
+    ldr     r3, =ubiqos_arm_trap_msp
+    str     r2, [r3]
+
     // The process stack, which is where the hardware frame already is. A
     // process always runs on PSP; only these handlers run on MSP.
     mrs     r0, psp
@@ -147,4 +158,14 @@ ubiqos_trap_vector:
     // hardware frame on the way.
     bx      lr
 
+.ltorg
+
 ubiqos_trap_vector_end:
+
+// See the top of ubiqos_trap_vector. One word, shared by both cores: only a
+// fault that stops the machine reads it.
+.section .bss
+.align 2
+.global ubiqos_arm_trap_msp
+ubiqos_arm_trap_msp:
+    .space 4

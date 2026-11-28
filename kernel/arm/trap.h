@@ -164,6 +164,20 @@ static inline void ubiqos_arch_set_stack_limit(uint32_t limit) { (void)limit; }
 // needs in order to have anything to restart.
 #define UBIQOS_TRAP_IN_PROCESS(f) (((f)->exc_return & 0xCu) == 0xCu)
 
+// Whether the trap came from handler mode -- an interrupt handler -- which
+// EXC_RETURN says in bit 2: clear, and the core pushed its frame on MSP. The
+// frame scheduler.S hands over is built on the process stack whatever happened,
+// so for such a trap its pc, lr and xPSR are the interrupted process's, and the
+// handler's own are in the hardware frame where MSP stood on entry.
+extern uint32_t ubiqos_arm_trap_msp;
+#define UBIQOS_TRAP_FROM_HANDLER(f) (((f)->exc_return & 0x4u) == 0u)
+#define ARM_HW_FRAME(i) (((const volatile uint32_t *)(uintptr_t)ubiqos_arm_trap_msp)[i])
+#define UBIQOS_TRAP_PC(f) (UBIQOS_TRAP_FROM_HANDLER(f) ? ARM_HW_FRAME(6) : (f)->pc)
+#define UBIQOS_TRAP_LR(f) (UBIQOS_TRAP_FROM_HANDLER(f) ? ARM_HW_FRAME(5) : (f)->lr)
+// The exception the faulting handler was serving, from its stacked xPSR: 16
+// and up are interrupts, IRQ n being 16 + n.
+#define UBIQOS_TRAP_HANDLER_EXC(f) (UBIQOS_TRAP_FROM_HANDLER(f) ? (ARM_HW_FRAME(7) & 0x1FFu) : 0u)
+
 // Every fault status the core latched, written back to clear it, so that the
 // next fault is read as itself and not as this one again. And a pending system
 // call is dropped, for the reason given above for the stack overflow.

@@ -75,6 +75,14 @@ static inline void ubiqos_arch_set_stack_limit(uint32_t limit) { (void)limit; }
 #define UBIQOS_TRAP_IN_PROCESS(f) ((void)(f), 0)
 #define UBIQOS_TRAP_CLEAR_FAULT() ((void)0)
 
+// The frame always holds the trapped code's own registers here: one trap
+// vector, one frame, whatever was running. See kernel/arm/trap.h for the
+// machine where that is not so.
+#define UBIQOS_TRAP_FROM_HANDLER(f) ((void)(f), 0)
+#define UBIQOS_TRAP_PC(f) ((f)->pc)
+#define UBIQOS_TRAP_LR(f) ((f)->ra)
+#define UBIQOS_TRAP_HANDLER_EXC(f) ((void)(f), 0u)
+
 // The global pointer every process runs with. Captured from the kernel once at
 // startup, because on this machine gp addresses the kernel's own small data and
 // a process that does not have it cannot call into the kernel at all.

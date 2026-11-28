@@ -1290,13 +1290,26 @@ uint32_t ubiqos_trap_handler(ubiqos_frame_t *frame) {
     // Write it down before saying anything, because saying it goes through the
     // console -- and a fault this early is usually a fault on the way to having
     // one. What the probe reads must not depend on the screen ever working.
-    ubiqos_crash_note(UBIQOS_CRASH_TRAP, frame->pc, frame->cause, UBIQOS_TRAP_FAULT(frame));
+    // The pc of the code that faulted, which on ARM is not the frame's when an
+    // interrupt handler did -- see UBIQOS_TRAP_FROM_HANDLER. Hex, for addr2line.
+    const uint32_t fault_pc = UBIQOS_TRAP_PC(frame);
+    ubiqos_crash_note(UBIQOS_CRASH_TRAP, fault_pc, frame->cause, UBIQOS_TRAP_FAULT(frame));
 
     ubiqos_print("\n*** UBIQOS TRAP: unhandled exception ***\n");
-    ubiqos_print("  pc ");     ubiqos_print_u32(frame->pc);
+    ubiqos_print("  pc ");     ubiqos_print_hex(fault_pc);
+    ubiqos_print("  lr ");     ubiqos_print_hex(UBIQOS_TRAP_LR(frame));
     ubiqos_print("  cause ");  ubiqos_print_u32(frame->cause);
-    ubiqos_print("  fault ");  ubiqos_print_u32(UBIQOS_TRAP_FAULT(frame));
+    ubiqos_print("  fault ");  ubiqos_print_hex(UBIQOS_TRAP_FAULT(frame));
     ubiqos_print("\n");
+    if (UBIQOS_TRAP_FROM_HANDLER(frame)) {
+        const uint32_t exc = UBIQOS_TRAP_HANDLER_EXC(frame);
+        ubiqos_print("  in the handler for ");
+        if (exc >= 16) { ubiqos_print("IRQ "); ubiqos_print_u32(exc - 16); }
+        else           { ubiqos_print("exception "); ubiqos_print_u32(exc); }
+        ubiqos_print("; the process it interrupted was at ");
+        ubiqos_print_hex(frame->pc);
+        ubiqos_print("\n");
+    }
     for (;;) {
         __asm__ volatile("wfi");
     }
