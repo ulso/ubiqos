@@ -55,6 +55,12 @@
 // only symptom was a sensor missing from a web page.
 #define MAX_SENSORS    20
 #define REDRAW_MS      2000
+// A sensor not heard for this long is taken off the table. Without it, one
+// that was switched off stayed on every page with its last reading for as
+// long as the scan ran: on the Challengers, a CO2/noise sensor unplugged in
+// the evening was still there the next morning (29 Nov 2026). Five minutes,
+// so that one that is only hard to hear does not come and go.
+#define SILENT_MS      300000u
 
 // The dongle is set up by commands it forgets, and one that has gone quiet for
 // this long is set up again. Sensors advertise several times a second, so
@@ -125,8 +131,10 @@ typedef struct {
     int32_t  temp;          // tenths
     uint32_t hum, bar, voc, pm1, pm25, pm10, co2;
     uint32_t als;               // ambient light, or a noise level byte-swapped
+    uint32_t heard;             // ubiqos_ticks_now() at its latest beacon
     bool     used;
 } sensor_t;
+_Static_assert(sizeof(sensor_t) % 4 == 0, "drop_silent copies it in words");
 
 // Eight kilobytes, because the table above is over a kilobyte and the default
 // four have to hold the thread-local data AND the stack. Raising the number of
@@ -353,6 +361,31 @@ static void remember(const uint8_t *b, uint32_t n, const char *addr)
     e->pm10     = le16(b, 21);
     e->als      = le16(b, 7);
     e->co2      = ((le16(b, 23) & 0xffu) << 8) | (le16(b, 23) >> 8);
+    e->heard    = ubiqos_ticks_now();
+}
+
+// Sensors not heard for SILENT_MS, gone from the table. The rest keep their
+// order, so a row does not jump on the screen because another one left.
+static void drop_silent(void)
+{
+    uint32_t now = ubiqos_ticks_now(), kept = 0;
+    for (uint32_t i = 0; i < sensor_count; i++) {
+        if (now - sensors[i].heard >= SILENT_MS)
+            continue;
+        if (kept != i) {
+            // Word by word: a structure assignment is a call to memcpy, and a
+            // module has none. Volatile, so that the loop is not turned back
+            // into one.
+            const uint32_t *from = (const uint32_t *)&sensors[i];
+            volatile uint32_t *to = (volatile uint32_t *)&sensors[kept];
+            for (uint32_t w = 0; w < sizeof(sensor_t) / 4; w++)
+                to[w] = from[w];
+        }
+        kept++;
+    }
+    if (kept < sensor_count)
+        said_full = false;      // there is room again, and it may fill again
+    sensor_count = kept;
 }
 
 /**
@@ -555,6 +588,8 @@ static void redraw(void)
                (unsigned long)(e->pm1 / 10),  (unsigned long)(e->pm1 % 10),
                (unsigned long)(e->pm25 / 10), (unsigned long)(e->pm25 % 10));
     }
+    // Rows left from a longer table, when a sensor has dropped off it.
+    printf("\x1b[J");
     drawn_rows = sensor_count + 1;
 }
 
@@ -762,6 +797,7 @@ static void run_hci(bool quiet)
         }
 
         if ((int32_t)(ubiqos_ticks_now() - next_draw) >= 0) {
+            drop_silent();
             if (!quiet) redraw();
             publish();
             next_draw = ubiqos_ticks_now() + REDRAW_MS;
@@ -926,6 +962,7 @@ void module_main(int argc, char **argv)
         // beaconing ten times a second would otherwise spend the whole console
         // on writing the same numbers again.
         if ((int32_t)(ubiqos_ticks_now() - next_draw) >= 0) {
+            drop_silent();
             if (!quiet) redraw();
             publish();
             next_draw = ubiqos_ticks_now() + REDRAW_MS;
