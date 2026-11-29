@@ -1649,6 +1649,12 @@ typedef struct {
 // that did not happen -- see lib/tinyusb-patched/README.md -- and a count of
 // zero after a Mac restart says the path was never exercised, not that it works.
 #define UBIQOS_USB_HALT_TAKEBACKS 14u
+
+// Times a port reset behind a hub never finished -- a plug that bounced -- and
+// the enumeration was ended so the hub could report the port again. Before
+// that change such a plug left the hub deaf for the rest of the run; see
+// lib/tinyusb-patched/README.md. Zero says the path never ran, not that it works.
+#define UBIQOS_USB_ENUM_RESTARTS 15u
 // addr | instance<<8 | wanted<<16 | armed<<17 | idle<<24, for eight slots
 #define UBIQOS_USB_HID          0x10u
 // dev<<0 | ep<<8 | has_transfer<<16 | started<<17 | stalled<<18 | failed<<24

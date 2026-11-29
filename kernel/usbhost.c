@@ -1199,6 +1199,10 @@ uint32_t ubiqos_usbhost_info(uint32_t what) {
     if (what == UBIQOS_USB_CDCGIVEUP)  return ubiqos_cdc_gaveup;
     if (what == UBIQOS_USB_REPEATKEY)  return repeat_key;
     if (what == UBIQOS_USB_KEYSIN)     return head;
+    {
+        extern uint32_t ubiqos_usb_enum_restarts;    // lib/tinyusb-patched usbh.c
+        if (what == UBIQOS_USB_ENUM_RESTARTS) return ubiqos_usb_enum_restarts;
+    }
     if (what == UBIQOS_USB_CORE1_BEATS) return core1_beats;
     if (what == UBIQOS_USB_CORE1_AGE)   return tusb_time_millis_api() - core1_last_ms;
 

@@ -1330,6 +1330,10 @@ static bool _parse_configuration_descriptor (uint8_t dev_addr, tusb_desc_configu
 static void enum_full_complete(void);
 
 // process device enumeration
+// UBIQOS: how often ENUM_HUB_CLEAR_RESET_1 below ended an enumeration whose port
+// reset never finished; read by usbstat. Written on core 1 only.
+uint32_t ubiqos_usb_enum_restarts;
+
 static void process_enumeration(tuh_xfer_t* xfer) {
   // Retry a few times with transfers in enumeration since device can be unstable when starting up
   enum {
@@ -1387,6 +1391,7 @@ static void process_enumeration(tuh_xfer_t* xfer) {
         // queued, so the enumeration never ended and the hub, whose status
         // poll is queued again only when one ends, went deaf for good. End it
         // here: the pending connection change starts it over with a new reset.
+        ubiqos_usb_enum_restarts++;   // usbstat's "enum restarts"
         enum_full_complete();
       }
       break;
