@@ -695,7 +695,18 @@ if(UBIQOS_HEAP_KB STREQUAL "auto")
         # the C heap is the SDK's and nearly idle. Before that 960x540 had to
         # come DOWN to 80 to link at all. C heap now: 33 kB at 800x600, 22 kB
         # at 960x540.
-        if(UBIQOS_VIDEO_MODE STREQUAL "960x540" OR UBIQOS_VIDEO_MODE STREQUAL "800x600")
+        #
+        # 112 at 960x540 (29 Nov 2026). kernel/video.c's two frame tables are
+        # 8 kB each and must sit on 8 kB boundaries, and they lead .bss, so
+        # .bss starts at the next boundary after .data: four bytes of code past
+        # one costs nearly 8 kB of padding. A usbstat counter of 30 bytes did
+        # that, and the C heap fell from 11.8 kB to 3.6, under the 4 kB
+        # check_heap.cmake demands. 8 kB out of the pool puts it back; the pool
+        # had 54 kB free with 13 processes. The real fix is to place those
+        # tables where their alignment costs nothing -- not done yet.
+        if(UBIQOS_VIDEO_MODE STREQUAL "960x540")
+            set(ubiqosHeapKB 112)
+        elseif(UBIQOS_VIDEO_MODE STREQUAL "800x600")
             set(ubiqosHeapKB 120)
         endif()
     endif()
