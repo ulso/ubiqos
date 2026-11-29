@@ -1,7 +1,7 @@
-# TinyUSB, with four files changed
+# TinyUSB, with five files changed
 
-The Pico SDK's TinyUSB is used as it ships, except for four files copied here:
-`class/cdc/cdc_host.c`, `host/hub.c` and
+The Pico SDK's TinyUSB is used as it ships, except for five files copied here:
+`class/cdc/cdc_host.c`, `host/hub.c`, `host/usbh.c` and
 `portable/raspberrypi/rp2040/dcd_rp2040.c` with a single change each, and
 `class/net/ncm_device.c` with three small ones. `CMakeLists.txt` lists the host
 sources by path, so pointing one of them at this directory is the whole of the
@@ -55,6 +55,31 @@ the endpoint was still busy, asserted, and was reverted. In this callback the
 transfer has just completed, so the endpoint is free, and the call is the same
 one the file already makes two cases further down.
 
+## host/usbh.c
+
+Behind a hub, enumeration starts with the hub driver resetting the port; then
+`enum_new_device` waits 450 ms and reads the port status, and
+`ENUM_HUB_CLEAR_RESET_1` goes on only if the status shows a reset change.
+Upstream had no `else`: it fell out of the switch with nothing queued, so the
+enumeration never ended. The hub's status poll is queued again only when an
+enumeration ends (`enum_full_complete`), so the hub then went deaf for the rest
+of the run -- every later plug and unplug behind it went unreported.
+
+Read over the Debug Probe on 29 Nov 2026, with the Fruit Jam still running,
+after a replugged keyboard was never seen: `_dev0.enumerating` 1 for hub 6
+port 1, the host's control transfer idle with `user_data` 2
+(`ENUM_HUB_CLEAR_RESET_1`), and the port status it had read 0x0101 / 0x0001 --
+connected, powered, **not enabled**, and a fresh connection change with no
+reset change. The plug had bounced during the reset. `usbstat` showed the hub's
+endpoint 0x81 `NOTHING QUEUED` with no failures, which is what tells this from
+the `hub.c` fault above: that one fails transfers first.
+
+The change: with no reset change, end the enumeration. The connection change
+is still pending, so the hub reports the port again at its next poll, and the
+hub driver resets it and starts over. `ENUM_HUB_CLEAR_RESET_2` has the same
+missing `else`, but nothing reaches it -- the only path there is under `#if 0`
+-- so it is left as upstream wrote it.
+
 ## Re-syncing after an SDK upgrade
 
 `CMakeLists.txt` will not let you forget: it holds `ubiqosPatchedFrom` beside
@@ -65,6 +90,7 @@ tells you to come here for.
     SDK=~/.pico-sdk/sdk/<version>/lib/tinyusb/src
     diff $SDK/class/cdc/cdc_host.c  lib/tinyusb-patched/class/cdc/cdc_host.c
     diff $SDK/host/hub.c            lib/tinyusb-patched/host/hub.c
+    diff $SDK/host/usbh.c           lib/tinyusb-patched/host/usbh.c
     diff $SDK/class/net/ncm_device.c lib/tinyusb-patched/class/net/ncm_device.c
     diff $SDK/portable/raspberrypi/rp2040/dcd_rp2040.c \
          lib/tinyusb-patched/portable/raspberrypi/rp2040/dcd_rp2040.c

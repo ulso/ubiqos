@@ -227,7 +227,7 @@ if(NOT ubiqosPatchedFrom STREQUAL sdkVersion)
     message(FATAL_ERROR
         "lib/tinyusb-patched holds copies of TinyUSB ${ubiqosPatchedFrom} and "
         "this build uses ${sdkVersion}.\n"
-        "  Four files are patched: class/cdc/cdc_host.c, host/hub.c, "
+        "  Five files are patched: class/cdc/cdc_host.c, host/hub.c, host/usbh.c, "
         "class/net/ncm_device.c and portable/raspberrypi/rp2040/dcd_rp2040.c. "
         "Diff each against the new SDK, carry the "
         "change over -- the README says what each one is -- "
@@ -236,7 +236,8 @@ if(NOT ubiqosPatchedFrom STREQUAL sdkVersion)
         "in the list below, and say so in lib/tinyusb-patched/README.md.\n"
         "  What is at stake: without these, an unplugged CDC device halts the "
         "core the USB host runs on, one failed hub transfer makes every "
-        "device behind the hub unremovable for the rest of the run, the "
+        "device behind the hub unremovable for the rest of the run, a plug "
+        "that bounces leaves the hub deaf in the same way, the "
         "network over the cable stays down after a Mac wakes up, and a Mac "
         "that restarts can panic the board off USB and WiFi alike.\n"
         "  lib/lwip-patched holds lwIP's apps/mdns/mdns.c and mdns_out.c from the "
@@ -374,7 +375,9 @@ add_executable(os_kernel
     ${ubiqosUsbPioSources}
 
     # TinyUSB's host side. The controller driver under it is the last line.
-    ${PICO_SDK_PATH}/lib/tinyusb/src/host/usbh.c
+    # Ours: a plug that bounces during the port reset left the enumeration
+    # unfinished, and the hub with it. See lib/tinyusb-patched/README.md.
+    ${CMAKE_CURRENT_SOURCE_DIR}/lib/tinyusb-patched/host/usbh.c
     # Ours too: the hub stops polling for ever after one failed transfer, which
     # is how an unplug goes unreported. See lib/tinyusb-patched/README.md.
     ${CMAKE_CURRENT_SOURCE_DIR}/lib/tinyusb-patched/host/hub.c
