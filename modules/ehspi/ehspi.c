@@ -1200,32 +1200,55 @@ static int associate(void)
 // C6 boards were being disassociated with reason 34 every few hours, each on
 // its own schedule, and the log could not say by which node. The channel says
 // which radio, and the signal is the one at the moment of joining.
-static void say_ap(void)
+//
+// The line is put together first and printed in one call. Printed in pieces
+// around the RPC, the kernel's own "interface up" line -- it follows
+// join_state, which is already 2 -- landed in the middle of it.
+static uint32_t put_str(char *o, uint32_t at, const char *s)
 {
+    while (*s) o[at++] = *s++;
+    return at;
+}
+
+static uint32_t put_dec(char *o, uint32_t at, uint32_t v)
+{
+    char d[10];
+    uint32_t n = 0;
+    do { d[n++] = (char)('0' + v % 10u); v /= 10u; } while (v);
+    while (n) o[at++] = d[--n];
+    return at;
+}
+
+static void say_joined(const char *what)
+{
+    char line[96];
+    uint32_t at = put_str(line, 0, what);
+
     uint8_t body[4], pl[256];
     uint32_t pl_len = 0;
-    if (rpc_full(REQ_STA_GET_AP_INFO, body, 0, 4000, 0, pl, sizeof(pl), &pl_len) != 0)
-        return;
-    ubiqos_eh_ap_t ap;
-    for (uint32_t k = 0; k < sizeof(ap); k++) ((uint8_t *)&ap)[k] = 0;
-    parse_reply_ap(pl, pl_len, &ap);
+    if (rpc_full(REQ_STA_GET_AP_INFO, body, 0, 4000, 0, pl, sizeof(pl), &pl_len) == 0) {
+        ubiqos_eh_ap_t ap;
+        for (uint32_t k = 0; k < sizeof(ap); k++) ((uint8_t *)&ap)[k] = 0;
+        parse_reply_ap(pl, pl_len, &ap);
 
-    static const char hex[] = "0123456789abcdef";
-    char s[18];
-    for (int i = 0; i < 6; i++) {
-        s[i * 3]     = hex[ap.bssid[i] >> 4];
-        s[i * 3 + 1] = hex[ap.bssid[i] & 15u];
-        s[i * 3 + 2] = i < 5 ? ':' : 0;
+        static const char hex[] = "0123456789abcdef";
+        at = put_str(line, at, " to ");
+        for (int i = 0; i < 6; i++) {
+            line[at++] = hex[ap.bssid[i] >> 4];
+            line[at++] = hex[ap.bssid[i] & 15u];
+            if (i < 5) line[at++] = ':';
+        }
+        at = put_str(line, at, ", channel ");
+        at = put_dec(line, at, ap.channel);
+        if (ap.rssi < 0) {
+            at = put_str(line, at, ", signal -");
+            at = put_dec(line, at, (uint32_t)-ap.rssi);
+            at = put_str(line, at, " dBm");
+        }
     }
-    K->print(" to ");
-    K->print(s);
-    K->print(", channel ");
-    K->print_u32(ap.channel);
-    if (ap.rssi < 0) {
-        K->print(", signal -");
-        K->print_u32((uint32_t)-ap.rssi);
-        K->print(" dBm");
-    }
+    line[at++] = '\n';
+    line[at] = 0;
+    K->print(line);
 }
 
 // Until it is back, or somebody asks for another network instead. The wait
@@ -1271,9 +1294,7 @@ static void rejoin(void)
         if (got > 0) {
             sta_lost = false;
             join_state = 2;
-            K->print("wifi: joined again");
-            say_ap();
-            K->print("\n");
+            say_joined("wifi: joined again");
             return;
         }
         if (attempts == 1 || attempts % 10 == 0) {
@@ -1411,9 +1432,7 @@ static void join_thread(void)
 
         if (!join_full(false)) { join_state = 3; continue; }
         join_state = 2;
-        K->print("wifi: joined");
-        say_ap();
-        K->print("\n");
+        say_joined("wifi: joined");
     }
 }
 
