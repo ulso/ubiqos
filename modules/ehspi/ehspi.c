@@ -1092,6 +1092,25 @@ static void parse_ap(const uint8_t *p, uint32_t len, ubiqos_eh_ap_t *out)
     }
 }
 
+// The record sits at field 2 of an answer that carries one -- the scan's next
+// record and the station's own access point alike; field 1 is the result,
+// which rpc_full has already read.
+static void parse_reply_ap(const uint8_t *pl, uint32_t pl_len, ubiqos_eh_ap_t *ap)
+{
+    uint32_t at = 0;
+    while (at < pl_len) {
+        uint32_t tag = get_varint(pl, pl_len, &at);
+        uint32_t field = tag >> 3, wire = tag & 7u;
+        if (!field) break;
+        if (wire == 0) { get_varint(pl, pl_len, &at); continue; }
+        if (wire != 2) break;
+        uint32_t k = get_varint(pl, pl_len, &at);
+        if (at + k > pl_len) break;
+        if (field == 2) parse_ap(pl + at, k, ap);
+        at += k;
+    }
+}
+
 static void do_scan(void)
 {
     uint8_t *body = rbody;
@@ -1128,21 +1147,7 @@ static void do_scan(void)
         ubiqos_eh_ap_t *ap = &scan_list[i];
         for (uint32_t k = 0; k < sizeof(*ap); k++) ((uint8_t*)ap)[k] = 0;
         ap->index = i;
-
-        // The record sits at field 2 of the answer; field 1 is the result,
-        // which rpc_full has already read for us.
-        uint32_t at = 0;
-        while (at < pl_len) {
-            uint32_t tag = get_varint(pl, pl_len, &at);
-            uint32_t field = tag >> 3, wire = tag & 7u;
-            if (!field) break;
-            if (wire == 0) { get_varint(pl, pl_len, &at); continue; }
-            if (wire != 2) break;
-            uint32_t k = get_varint(pl, pl_len, &at);
-            if (at + k > pl_len) break;
-            if (field == 2) parse_ap(pl + at, k, ap);
-            at += k;
-        }
+        parse_reply_ap(pl, pl_len, ap);
         if (!ap->ssid[0]) continue;     // hidden: no name to choose it by
         scan_found = i + 1;
     }
@@ -1189,6 +1194,40 @@ static int associate(void)
     return 0;
 }
 
+// Which node. In a mesh every node carries the same name and only the BSSID
+// tells them apart, so it goes on every "joined" line: that is what shows
+// which node a board was on when it was sent away. On 4 Dec 2026 all three
+// C6 boards were being disassociated with reason 34 every few hours, each on
+// its own schedule, and the log could not say by which node. The channel says
+// which radio, and the signal is the one at the moment of joining.
+static void say_ap(void)
+{
+    uint8_t body[4], pl[256];
+    uint32_t pl_len = 0;
+    if (rpc_full(REQ_STA_GET_AP_INFO, body, 0, 4000, 0, pl, sizeof(pl), &pl_len) != 0)
+        return;
+    ubiqos_eh_ap_t ap;
+    for (uint32_t k = 0; k < sizeof(ap); k++) ((uint8_t *)&ap)[k] = 0;
+    parse_reply_ap(pl, pl_len, &ap);
+
+    static const char hex[] = "0123456789abcdef";
+    char s[18];
+    for (int i = 0; i < 6; i++) {
+        s[i * 3]     = hex[ap.bssid[i] >> 4];
+        s[i * 3 + 1] = hex[ap.bssid[i] & 15u];
+        s[i * 3 + 2] = i < 5 ? ':' : 0;
+    }
+    K->print(" to ");
+    K->print(s);
+    K->print(", channel ");
+    K->print_u32(ap.channel);
+    if (ap.rssi < 0) {
+        K->print(", signal -");
+        K->print_u32((uint32_t)-ap.rssi);
+        K->print(" dBm");
+    }
+}
+
 // Until it is back, or somebody asks for another network instead. The wait
 // between attempts doubles to a minute, and the log hears about the first
 // failure and every tenth after it, not each one.
@@ -1232,7 +1271,9 @@ static void rejoin(void)
         if (got > 0) {
             sta_lost = false;
             join_state = 2;
-            K->print("wifi: joined again\n");
+            K->print("wifi: joined again");
+            say_ap();
+            K->print("\n");
             return;
         }
         if (attempts == 1 || attempts % 10 == 0) {
@@ -1370,7 +1411,9 @@ static void join_thread(void)
 
         if (!join_full(false)) { join_state = 3; continue; }
         join_state = 2;
-        K->print("wifi: joined\n");
+        K->print("wifi: joined");
+        say_ap();
+        K->print("\n");
     }
 }
 
