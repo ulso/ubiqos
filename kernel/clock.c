@@ -277,15 +277,20 @@ void ubiqos_clock_stamp(char *out, uint32_t cap)
     *p = 0;
 }
 
-void ubiqos_clock_time_only(char *out, uint32_t cap)
+void ubiqos_clock_time_ago(uint32_t seconds_ago, char *out, uint32_t cap)
 {
     if (cap < 9) { if (cap) out[0] = 0; return; }
     if (!have_it) { out[0] = 0; return; }
 
-    const uint32_t s = ubiqos_clock_local() % 86400u;
+    const uint32_t s = (ubiqos_clock_local() - seconds_ago) % 86400u;
     char *p = out;
     p = two(p, s / 3600u);
     *p++ = ':'; p = two(p, (s / 60u) % 60u);
     *p++ = ':'; p = two(p, s % 60u);
     *p = 0;
+}
+
+void ubiqos_clock_time_only(char *out, uint32_t cap)
+{
+    ubiqos_clock_time_ago(0, out, cap);
 }

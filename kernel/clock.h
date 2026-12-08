@@ -63,4 +63,9 @@ void ubiqos_clock_stamp(char *out, uint32_t cap);
 // print it unconditionally and get nothing before the network answers.
 void ubiqos_clock_time_only(char *out, uint32_t cap);
 
+// The same for a moment that is over: what the clock said seconds_ago. For a
+// line written when something ENDS about when it began, which is the time a
+// reader goes looking for in the other logs.
+void ubiqos_clock_time_ago(uint32_t seconds_ago, char *out, uint32_t cap);
+
 #endif

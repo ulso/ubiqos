@@ -201,8 +201,11 @@ void tud_resume_cb(void) {
 
             // Always said, however many events have gone before: a new longest
             // is rare and is the one line a morning-after reading wants.
+            // The wall clock of the START, as the uptime beside it is. It was
+            // the time of the resume, which put "began at 5275s (11:28:41)"
+            // in the log for a quiet that began at 11:24:00.
             char hhmmss[12];
-            ubiqos_clock_time_only(hhmmss, sizeof hhmmss);
+            ubiqos_clock_time_ago((uint32_t)(quiet / 1000000u), hhmmss, sizeof hhmmss);
             ubiqos_print("usb: longest quiet so far ");
             ubiqos_print_u32(ms / 1000u);
             ubiqos_print("s, which began at ");
