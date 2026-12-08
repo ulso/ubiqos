@@ -127,6 +127,24 @@ board could not be reached on its own cable -- see `kernel/lwipdhcpd.c`.
 A board without a card gives each board its own default in its header -- the
 Challenger+ is 192.168.8.1 -- and can keep another in flash, below.
 
+## The WiFi keepalive
+
+    wifi_keepalive = 10
+
+Seconds between the ARP requests the board sends its router while the WiFi
+has an address, so that the link is never idle; 10 when the file does not say,
+and 0 turns it off. Anything else than 0 to 3600 is refused with a line saying
+so.
+
+It is there because a TP-Link Deco mesh threw an idle Fruit Jam off with
+reason 34, "too many frames unacknowledged", every one to five hours, at
+-42 dBm. With power save already off, traffic was what made the difference: a
+ping every ten seconds from another machine stopped the kicks for as long as
+it ran. See `keep_alive` in `kernel/ehnet.c`.
+
+Only on boards whose WiFi is ESP-Hosted, which is the Fruit Jam's; the setting
+is read everywhere and does nothing elsewhere.
+
 ## Without a card: settings kept in flash
 
 A board with no card -- the Challenger+, the NUCLEO boards -- keeps the part of

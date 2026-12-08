@@ -52,6 +52,10 @@ uint32_t ubiqos_config_usb_address(void);
 #endif
 void ubiqos_config_address_text(uint32_t a, char out[16]);
 
+// Seconds between the keepalives the WiFi sends its router, 10 unless the
+// file said otherwise; 0 means none. See keep_alive in kernel/ehnet.c.
+uint32_t ubiqos_config_wifi_keepalive(void);
+
 // The settings kept in flash for a board with no card: their text into out,
 // and its length, 0 when none are kept. And keeping one, or forgetting it with
 // an empty value -- a sector erase, so the filesystem server's to call. 0, or

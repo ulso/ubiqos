@@ -47,6 +47,7 @@
 #include "../common/ubiqos_abi.h"
 
 void ubiqos_print(const char *s);
+void ubiqos_print_u32(uint32_t v);
 
 #define CONFIG_PATH "config.txt"
 
@@ -204,6 +205,20 @@ static void take_usb_address(const char *v, uint32_t n) {
     ubiqos_print("\n");
 }
 
+// "wifi_keepalive = 10": whole seconds, 0 to 3600, where 0 turns it off. Ten
+// is what was measured to be enough -- see keep_alive in kernel/ehnet.c.
+static uint32_t wifi_keepalive = 10;
+uint32_t ubiqos_config_wifi_keepalive(void) { return wifi_keepalive; }
+
+static void take_wifi_keepalive(const char *v, uint32_t n) {
+    uint32_t x = 0, i = 0;
+    while (i < n && i < 5 && v[i] >= '0' && v[i] <= '9') x = x * 10 + (uint32_t)(v[i++] - '0');
+    if (i && i == n && x <= 3600) { wifi_keepalive = x; return; }
+    ubiqos_print("config: wifi_keepalive is seconds, 0 to 3600; keeping ");
+    ubiqos_print_u32(wifi_keepalive);
+    ubiqos_print("\n");
+}
+
 // One line, already stripped of its newline.
 static void take_line(char *l, uint32_t n) {
     // A comment starts at a '#' that begins the line or follows a blank, and
@@ -252,6 +267,8 @@ static void take_line(char *l, uint32_t n) {
         take_timezone(l + val, vallen);
     } else if (key_is(l + key, keylen, "usb_address")) {
         take_usb_address(l + val, vallen);
+    } else if (key_is(l + key, keylen, "wifi_keepalive")) {
+        take_wifi_keepalive(l + val, vallen);
     }
     // Anything else is somebody else's setting, or a typo. Neither is worth
     // refusing the rest of the file over.

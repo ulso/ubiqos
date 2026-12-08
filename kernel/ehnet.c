@@ -304,10 +304,53 @@ static void follow_the_radio(void)
     }
 }
 
+// A little traffic every few seconds, because an idle board is thrown off.
+//
+// The house's Deco mesh disconnected this board with reason 34, "too many
+// frames unacknowledged", every one to five hours, at -42 dBm from an access
+// point a metre and a half away. Power save is not it: the C6 answers
+// `ehrpc ps` with 0. What settled it was traffic from outside (December 2026):
+// five pings a second from the Mac, 18 h 49 min, no kick; none, kicked after
+// 16 minutes; one ping every ten seconds, 17 h 44 min, no kick. What goes
+// unacknowledged is not known -- most likely whatever the access point sends
+// to find out whether a quiet client is still there -- but a client that is
+// never quiet is never asked.
+//
+// An ARP request for the router, because it is the smallest exchange that
+// goes both ways through the air -- ours out, the router's reply back to this
+// station alone -- and it needs no socket and no process. It also keeps the
+// router's own entry fresh, which costs nothing.
+//
+// Every wifi_keepalive seconds from config.txt, 10 unless it says otherwise,
+// and 0 turns it off. Only with an address and a router: before DHCP there is
+// nobody to ask, and after the link is lost there is no air to ask through.
+static void keep_alive(void)
+{
+    static uint64_t last;
+    static bool said;
+    const uint32_t every = ubiqos_config_wifi_keepalive();
+    if (!every || !netif_is_link_up(&wnif)) return;
+    const ip4_addr_t *gw = netif_ip4_gw(&wnif);
+    if (ip4_addr_isany(gw)) return;
+
+    const uint64_t now = time_us_64();
+    if (now - last < (uint64_t)every * 1000000u) return;
+    last = now;
+    etharp_request(&wnif, gw);
+
+    if (!said) {
+        said = true;
+        ubiqos_print("wifi: asking the router for its address every ");
+        ubiqos_print_u32(every);
+        ubiqos_print(" s, so the link is never idle\n");
+    }
+}
+
 void ubiqos_eh_netif_poll(void)
 {
     if (!up) return;
     follow_the_radio();
+    keep_alive();
 
     for (int budget = 0; budget < 8; budget++) {
         static uint8_t frame[EH_FRAME_MAX];
