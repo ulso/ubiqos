@@ -800,6 +800,47 @@ by finding out: the SPI link carries a few megabits, which 802.11n carries
 many times over. What it cured in use: an ssh session over WiFi was treacle
 every time, and one over the USB cable was not.
 
+## Thrown off for being quiet
+
+The house network is a TP-Link Deco mesh, and it threw the board off every one
+to five hours -- once after fifteen -- with reason 34, "too many frames
+unacknowledged". The signal was -42 dBm from a node a metre and a half away,
+and the board was back on the same access point ten seconds later, so this
+was never a weak link.
+
+Three things were ruled out first:
+
+* **Roaming between nodes.** In the Deco app the board was bound to the one
+  node in the room (6 December 2026). The next kick came an hour later, from
+  that node. The binding did leave a trace: the first join after a restart
+  went to a node upstairs and was refused at once, reason 202 or 203, before
+  the right one took it.
+* **Power save.** `ehrpc ps` answers 0, as `radio_prepare` has set it since
+  the latency work above.
+* **The protocol.** `ehrpc phy` says 802.11n, 20 MHz.
+
+What separated the cases was traffic. A pinger on the Mac sent ICMP to the
+board over the wired LAN, and each run was compared with the kicks in dmesg:
+
+| traffic to the board | how long | kicks |
+|---|---|---|
+| five pings a second | 18 h 49 min | none (337647 of 337647 replies) |
+| none | 6 h 47 min | two: after 16 min, and 5.4 h later |
+| one ping every 10 s | 17 h 51 min | none |
+| the board's own keepalive, below | 45 h | none |
+
+So `kernel/ehnet.c` now sends the router an ARP request every
+`wifi_keepalive` seconds, 10 unless config.txt says otherwise, while the WiFi
+has an address. The router's reply comes back to this station alone, so the
+exchange crosses the air both ways, as the pings did. The last 24 hours of the
+45 ran with the node binding removed and the Deco's "seamless roaming" on,
+which it had been throughout, and the board never changed node.
+
+What actually went unacknowledged is not known. The likeliest reading is that
+the access point probes a client that has gone quiet and the C6 misses the
+probe, but only a capture of the air would show it, and one was never needed:
+a client that is never quiet is never probed.
+
 ## Why not UART
 
 UART needs no extra pins and GP8/GP9 are already there. Espressif's own design
