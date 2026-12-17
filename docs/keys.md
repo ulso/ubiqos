@@ -156,6 +156,11 @@ seconds. `wifi scan` shows the same list, with a mark against the ones there
 is a key for. A hidden network broadcasts no name and is in no scan, so that
 one is still `wifi connect <ssid>`.
 
+**`wifi auto keep`** is the same, again and again until the board is joined:
+after five seconds, then ten, and once a minute in the end. The first look says
+what it sees and the ones after it say nothing. It is what a board runs at boot
+when the store opens by itself -- see below.
+
 With the store locked, or with no key for that network, `wifi connect` asks at
 the keyboard as it always has. `/sd/config.txt` is unchanged and is still what
 makes a board join by itself at boot: the store is sealed then, and nothing can
@@ -198,8 +203,11 @@ on: /sd/unlock.key written; the store opens at boot while it is there
 ```
 
 At the next start the kernel finds `/sd/unlock.key`, opens the store with it,
-and then does what `key unlock` does afterwards -- `wifi auto`, and sshd if
-there is a password for it. The log says so:
+and then does what `key unlock` does afterwards -- joins the network, and starts
+sshd if there is a password for it. One thing is different, because nobody is
+sitting there: it is `wifi auto keep`, which goes on looking. After a power cut
+the board is up in a second and the access points in minutes, and looking once
+left it without a network until somebody came by. The log says so:
 
 ```
 Keys: unlocked by /sd/unlock.key

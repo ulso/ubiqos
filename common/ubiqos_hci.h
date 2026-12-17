@@ -20,12 +20,17 @@
 // Not while the driver is joining a network. Its join is RPCs too, on the
 // same control plane with the same one inbox, and a question asked in the
 // middle of it has its answer taken by whichever side reads first. A minute
-// at most: a join that takes longer has failed in some way of its own.
+// at most: a join that takes longer has failed in some way of its own. Nor
+// while it is scanning, for the same reason: a board whose network is not
+// there yet looks for it again and again.
 static inline void ubiqos_hci_power_on(int32_t dev, bool quiet)
 {
     for (int i = 0; i < 600; i++) {
         uint32_t state = 0;
-        if (ubiqos_getstat(dev, UBIQOS_SS_EH_JOINED, &state, sizeof state) < 0 || state != 1) break;
+        uint32_t scan = 0;
+        if (ubiqos_getstat(dev, UBIQOS_SS_EH_JOINED, &state, sizeof state) < 0) break;
+        ubiqos_getstat(dev, UBIQOS_SS_EH_SCAN, &scan, sizeof scan);
+        if (state != 1 && scan != UBIQOS_SCAN_RUNNING) break;
         ubiqos_sleep(100);
     }
     const int32_t pid = ubiqos_exec("ehrpc", quiet ? "bt quiet" : "bt");

@@ -123,7 +123,12 @@ static void serve_ssh(void) {
 //
 // Only when the store actually holds a network's password. A board whose keys
 // are all for web services has no business turning a radio on.
-static void join_if_networks(void) {
+//
+// At boot nobody is watching, and the network may not be there yet: after a
+// power cut the board is up long before the access points. So there it is
+// `auto keep`, which looks until it finds one, and it is not waited for --
+// sshd serves the cable too, and need not stand in line behind the radio.
+static void join_if_networks(bool at_boot) {
     ubiqos_keyreq_t r;
     const int32_t n = ubiqos_key_op(UBIQOS_KEY_OP_COUNT, &r);
     bool any = false;
@@ -136,14 +141,14 @@ static void join_if_networks(void) {
     }
     if (!any) return;
 
-    const int32_t pid = ubiqos_exec("wifi", "auto");
-    if (pid >= 0) ubiqos_wait(pid);
+    const int32_t pid = ubiqos_exec("wifi", at_boot ? "auto keep" : "auto");
+    if (pid >= 0 && !at_boot) ubiqos_wait(pid);
 }
 
 // What an open store is for, done once it is open: by `key unlock`, and at
 // boot by the kernel running `key opened` after the key file has opened it.
-static void opened(void) {
-    join_if_networks();     // the network first: sshd waits for a stack
+static void opened(bool at_boot) {
+    join_if_networks(at_boot);
     serve_ssh();
 }
 
@@ -193,7 +198,7 @@ static void unlock(void) {
 
     if (rc == 0 || rc == 1) {
         say(rc ? "a new store, unlocked\r\n" : "unlocked\r\n");
-        opened();
+        opened(false);
         return;
     }
     if (rc == -6)      say("key: that is not the passphrase, or the store has been changed\r\n");
@@ -258,7 +263,7 @@ void module_main(int argc, char **argv) {
     // hand it does no harm: with the store locked it does nothing at all.
     if (argc == 2 && is(argv[1], "opened")) {
         ubiqos_keyreq_t r;
-        if (ubiqos_key_op(UBIQOS_KEY_OP_STATE, &r) == (int32_t)UBIQOS_KEYS_OPEN) opened();
+        if (ubiqos_key_op(UBIQOS_KEY_OP_STATE, &r) == (int32_t)UBIQOS_KEYS_OPEN) opened(true);
         return;
     }
     if (argc == 2 && is(argv[1], "destroy")) {

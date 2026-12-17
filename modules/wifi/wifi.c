@@ -3,7 +3,7 @@
 // wifi -- the name people type, in front of ehrpc.
 //
 //   wifi connect <ssid>    join a network; the password is asked for
-//   wifi auto              join whichever network the key store has a key for
+//   wifi auto [keep]       join whichever network the key store has a key for
 //   wifi scan              which networks are in earshot
 //   wifi rssi              how strong the access point's signal is
 //   wifi mode | ps         what the radio is doing
@@ -24,7 +24,7 @@ static bool is(const char *a, const char *b) {
 
 void module_main(int argc, char **argv) {
     if (ubiqos_help(argc, argv,
-            "usage: wifi connect <ssid> | auto | scan | rssi | mode | ps\n\n"
+            "usage: wifi connect <ssid> | auto [keep] | scan | rssi | mode | ps\n\n"
             "  connect <ssid>  join a network. A password kept in the key store\n"
             "                  under 'wifi.<ssid>' is used without asking; failing\n"
             "                  that the password is asked for, never echoed and\n"
@@ -32,6 +32,8 @@ void module_main(int argc, char **argv) {
             "  auto            of the networks in earshot, join the strongest\n"
             "                  one the unlocked store has a key for -- one board,\n"
             "                  several places\n"
+            "  auto keep       the same, again and again until it is joined. What\n"
+            "                  a board does at boot when a file opens its store\n"
             "  scan            which networks are in earshot, strongest first,\n"
             "                  and which of them there is a key for\n"
             "  rssi            the access point's signal strength\n"
@@ -41,13 +43,14 @@ void module_main(int argc, char **argv) {
             "without typing, put ssid and password in /sd/config.txt.\n"))
         return;
 
-    const bool connect = argc == 3 && is(argv[1], "connect");
+    const bool connect = argc == 3 && (is(argv[1], "connect")
+                                       || (is(argv[1], "auto") && is(argv[2], "keep")));
     const bool simple  = argc == 2 && (is(argv[1], "rssi") || is(argv[1], "mode")
                                        || is(argv[1], "ps") || is(argv[1], "auto")
                                        || is(argv[1], "scan") || is(argv[1], "phy"));
     if (!connect && !simple) {
         ubiqos_write_str(UBIQOS_STDOUT,
-                         "usage: wifi connect <ssid> | auto | scan | rssi | mode | ps | phy\r\n");
+                         "usage: wifi connect <ssid> | auto [keep] | scan | rssi | mode | ps | phy\r\n");
         return;
     }
 

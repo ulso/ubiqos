@@ -610,6 +610,22 @@ one name from each of its radios, so the same name appears several times -- the
 password is the same for all of them, and a name that has been refused once is
 not tried again.
 
+### The network that is not there yet
+
+A network that was lost is joined again for as long as it takes, and has been
+since October. The FIRST join was tried once: a house without power for an hour
+and a half on 17 December 2026 came back with the boards up in a second and the
+mesh in minutes, and they had looked, found nothing and given up by then.
+
+Both ways in go on now. `wifi auto keep` is what a board with an open key store
+runs at boot, and it scans until a network it has a key for is there.
+`UBIQOS_SS_EH_JOIN_STAY` is what the kernel uses for the network in
+`/sd/wificfg.txt`: the driver's own retry, the same loop that rejoins a lost
+one. A join somebody typed is still tried once, so that a wrong password gets
+an answer, and it goes ahead of an attempt the driver is making by itself --
+which it did not: while the board was trying to get back to a lost network,
+`wifi connect` to another was refused.
+
 ### The remaining latency is not the transport's
 
 The driver now counts what an outbound frame waits between being handed over

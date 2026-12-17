@@ -408,12 +408,12 @@ static void do_peek(int32_t dev) {
 // and wiped before this returns.
 // Wait for the radio to say what happened, however the joining was asked for.
 // Returns 2 joined, 3 refused, 0 still trying when the time is up.
-static uint32_t wait_join(int32_t dev, int tenths) {
+static uint32_t wait_join(int32_t dev, int tenths, bool dots) {
     for (int waited = 0; waited < tenths; waited++) {
         uint32_t state = 0;
         ubiqos_getstat(dev, UBIQOS_SS_EH_JOINED, &state, sizeof(state));
         if (state == 2 || state == 3) return state;
-        if ((waited % 20) == 0) say(".");
+        if (dots && (waited % 20) == 0) say(".");
         ubiqos_sleep(100);
     }
     return 0;
@@ -421,7 +421,7 @@ static uint32_t wait_join(int32_t dev, int tenths) {
 
 static void watch_join(int32_t dev) {
     say("joining");
-    const uint32_t state = wait_join(dev, 400);
+    const uint32_t state = wait_join(dev, 400, true);
     if (state == 2)      say("\r\njoined\r\n");
     else if (state == 3) say("\r\nit did not join -- the console log says why\r\n");
     else                 say("\r\nstill trying after forty seconds\r\n");
@@ -528,19 +528,25 @@ static void do_scan(int32_t dev) {
 //
 // A name is not a secret and this program may read the list; the passwords
 // stay in the kernel, as they do for `connect`.
-static void do_auto(int32_t dev) {
+//
+// True when there is nothing more to do: joined, or no store to look in.
+static bool do_auto(int32_t dev, bool tell) {
     ubiqos_keyreq_t r;
     for (uint32_t i = 0; i < sizeof r; i++) ((uint8_t *)&r)[i] = 0;
     if (ubiqos_key_op(UBIQOS_KEY_OP_STATE, &r) != (int32_t)UBIQOS_KEYS_OPEN) {
-        say("the key store is locked -- 'key unlock' first\r\n");
-        return;
+        if (tell) say("the key store is locked -- 'key unlock' first\r\n");
+        return true;
     }
     uint32_t state = 0;
     ubiqos_getstat(dev, UBIQOS_SS_EH_JOINED, &state, sizeof(state));
-    if (state == 2) { say("already joined\r\n"); return; }
+    if (state == 2) { if (tell) say("already joined\r\n"); return true; }
 
-    if (!collect_scan(dev, true)) return;
-    if (!ap_count) { say("nothing in earshot\r\n"); return; }
+    if (!collect_scan(dev, tell)) return false;
+    if (!ap_count) { if (tell) say("nothing in earshot\r\n"); return false; }
+
+    // A password that is refused is refused every minute, and said once.
+    static bool refused;
+    const bool loud = tell || !refused;
 
     uint32_t tried = 0;
     for (uint32_t i = 0; i < ap_count; i++) {
@@ -556,23 +562,24 @@ static void do_auto(int32_t dev) {
         if (again) continue;
 
         tried++;
-        say("trying ");
-        say(ssid);
+        if (loud) { say("trying "); say(ssid); }
         uint32_t n = 0;
         while (ssid[n]) n++;
         if (ubiqos_setstat(dev, UBIQOS_SS_EH_JOIN_KEY, ssid, n + 1) < 0) {
-            say(" -- the driver would not take it\r\n");
+            if (loud) say(" -- the driver would not take it\r\n");
             continue;
         }
         // Each attempt is waited out to the end. The driver refuses a second
         // one while the first is still running, so cutting it short does not
         // save time -- it only makes the next network report a failure that
         // never happened.
-        const uint32_t got = wait_join(dev, 400);
-        if (got == 2) { say("\r\njoined\r\n"); return; }
-        if (got == 0) { say("\r\nstill trying -- stopping here\r\n"); return; }
-        say("\r\nthat password is not the one it wants\r\n");
+        const uint32_t got = wait_join(dev, 400, loud);
+        if (got == 2) { say("\r\njoined\r\n"); return true; }
+        if (got == 0) { if (loud) say("\r\nstill trying -- stopping here\r\n"); return false; }
+        if (loud) say("\r\nit did not let us in -- the wrong password, or too far away\r\n");
+        refused = true;
     }
+    if (!tell) return false;
 
     if (!tried) {
         // Which is worth saying plainly, because the store may well be full of
@@ -581,6 +588,29 @@ static void do_auto(int32_t dev) {
             "and a hidden network is not in that list: 'wifi connect <ssid>'\r\n");
     } else {
         say("none of them let us in\r\n");
+    }
+    return false;
+}
+
+// The same until it works, for a board nobody is sitting at. `key opened` runs
+// it at boot.
+//
+// After a power cut in the house the board is up in a second and the access
+// points in minutes. One look around at boot found nothing, said so on the
+// screen, and the board was without a network until somebody came by and
+// typed `wifi auto` (17 Dec 2026). The driver goes on for ever once it HAS
+// been joined; this is the part before that.
+//
+// The first look says what it sees and the ones after it are silent, until
+// there is a network to try. Somebody who joins by hand in the meantime ends
+// it: the next look finds the board joined.
+static void do_auto_keep(int32_t dev) {
+    uint32_t wait_s = 5;
+    for (bool first = true; !do_auto(dev, first); first = false) {
+        if (first) say("looking again until there is one\r\n");
+        ubiqos_sleep(wait_s * 1000u);
+        if (wait_s < 60) wait_s *= 2;
+        if (wait_s > 60) wait_s = 60;
     }
 }
 
@@ -769,7 +799,7 @@ static void do_bt(int32_t dev, bool quiet) {
 
 void module_main(int argc, char **argv) {
     if (ubiqos_help(argc, argv,
-            "usage: ehrpc mode | peek | connect <ssid> | auto | scan\n\n"
+            "usage: ehrpc mode | peek | connect <ssid> | auto [keep] | scan\n\n"
             "Asks the ESP32-C6 a question on ESP-Hosted's control plane.\n\n"
             "  mode    which WiFi mode the radio is in\n"
             "  ps      which power-saving mode it is actually in\n"
@@ -786,12 +816,14 @@ void module_main(int argc, char **argv) {
             "          is what makes the board join by itself at boot\n"
             "  scan    which networks are in earshot, strongest first\n"
             "  auto    of the networks in earshot, join the strongest one the\n"
-            "          unlocked key store has a password for\n")) return;
+            "          unlocked key store has a password for\n"
+            "  auto keep   the same, again and again until it is joined\n")) return;
 
     bool mode = argc == 2 && is(argv[1], "mode");
     bool peek = argc == 2 && is(argv[1], "peek");
     bool conn = argc == 3 && is(argv[1], "connect");
-    const bool automatic = argc == 2 && is(argv[1], "auto");
+    const bool keep      = argc == 3 && is(argv[1], "auto") && is(argv[2], "keep");
+    const bool automatic = keep || (argc == 2 && is(argv[1], "auto"));
     const bool scanning  = argc == 2 && is(argv[1], "scan");
     bool ps   = argc == 2 && is(argv[1], "ps");
     bool rssi = argc == 2 && is(argv[1], "rssi");
@@ -799,13 +831,14 @@ void module_main(int argc, char **argv) {
     bool bt   = (argc == 2 || (argc == 3 && is(argv[2], "quiet"))) && is(argv[1], "bt");
     const bool drop = argc == 2 && is(argv[1], "drop");
     if (!mode && !peek && !conn && !ps && !rssi && !phy && !bt && !drop && !automatic && !scanning) {
-        say("usage: ehrpc mode | ps | rssi | phy | bt | drop | peek | connect <ssid> | auto | scan\r\n");
+        say("usage: ehrpc mode | ps | rssi | phy | bt | drop | peek | connect <ssid> | auto [keep] | scan\r\n");
         return;
     }
 
     int32_t dev = ubiqos_open("/dev/eh");
     if (dev < 0) { say("ehrpc: no /dev/eh\r\n"); return; }
-    if (automatic)      do_auto(dev);
+    if (keep)           do_auto_keep(dev);
+    else if (automatic) do_auto(dev, true);
     else if (scanning)  do_scan(dev);
     else if (mode)      do_mode(dev);
     else if (ps)   do_ps(dev);
