@@ -757,6 +757,13 @@ typedef struct {
 #define UBIQOS_SS_EH_HCI_RX  0x0419u   // getstat: uint8_t[], one H4 packet in
 #define UBIQOS_SS_EH_HCI_TX  0x041Au   // setstat: uint8_t[], one H4 packet out
 
+// UBIQOS_SS_EH_JOIN for a network nobody is sitting there waiting for: the
+// same bytes, and not given up. What the kernel uses for the network named on
+// the card. A person who typed a password wants to hear that it was wrong; a
+// board that started before its access point did wants to be on the network
+// when there is one.
+#define UBIQOS_SS_EH_JOIN_STAY 0x041Bu // char[], "ssid\0password"
+
 #define UBIQOS_SCAN_NEVER    0u        // nobody has asked yet
 #define UBIQOS_SCAN_RUNNING  1u
 #define UBIQOS_SCAN_DONE     2u

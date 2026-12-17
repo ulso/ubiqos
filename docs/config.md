@@ -216,7 +216,9 @@ one `cat`, so it does not:
 * writing is still allowed, so an editor can replace it, and so is `rm`;
 * the board joins the network named there by itself at boot. The kernel hands
   the password to the WiFi driver, which does the joining, so no process ever
-  sees it.
+  sees it. If the network is not there yet -- after a power cut the board is up
+  long before the access points -- the driver goes on trying, once a minute in
+  the end, until it is.
 
 `usbdisk` is the hole that remains, and it is left open deliberately: it hands
 the whole card to a host as a block device, which is what it is for, and

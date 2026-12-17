@@ -815,8 +815,12 @@ static volatile uint32_t user_wrote_us;
 static volatile uint32_t join_state;            // UBIQOS_SS_EH_JOINED's answer
 static char join_creds[100];
 static volatile bool join_wanted;
+static volatile bool join_stay;                 // and not to be given up
+static volatile bool in_background;             // see until_joined
 static bool join_running;
 static bool radio_started;                      // esp_wifi_start has been run
+static bool configured;                         // and knows the network to join
+static bool hushed;                             // the log has heard this one already
 
 // The scan's side of the same thread. A scan and a join never run at once:
 // both are RPC sequences that take seconds, and the thread does one thing.
@@ -970,6 +974,7 @@ static bool rpc_ok(const char *what, uint32_t msg_id, const uint8_t *body,
                    uint32_t len, uint32_t ms) {
     int32_t r = rpc(msg_id, body, len, ms, 0);
     if (r == 0) return true;
+    if (hushed) return false;
     K->print("wifi: ");
     K->print(what);
     if (r < 0) K->print(" got no answer\n");
@@ -1049,7 +1054,7 @@ static bool radio_prepare(void)
     // will not let WiFi stay awake -- the two share it -- and a firmware that
     // has one answers this with an error. WiFi works all the same, slower.
     n = put_field(body, 1, 0);                  // WIFI_PS_NONE
-    if (!rpc_ok("power save off", REQ_SET_PS, body, n, 5000))
+    if (!rpc_ok("power save off", REQ_SET_PS, body, n, 5000) && !hushed)
         K->print("wifi: so the radio sleeps between beacons -- a Bluetooth controller shares it\n");
     return true;
 }
@@ -1153,6 +1158,14 @@ static void do_scan(void)
     }
 
     scan_state = UBIQOS_SCAN_DONE;
+
+    // The first one, and after that only when there has come to be something
+    // in earshot or nothing: `wifi auto keep` looks once a minute for as long
+    // as there is no network, and the log has better uses.
+    static int32_t said = -1;
+    const int32_t any = scan_found != 0;
+    if (any == said) return;
+    said = any;
     K->print("wifi: the scan found ");
     K->print_u32(scan_found);
     K->print("\n");
@@ -1170,6 +1183,7 @@ static void do_scan(void)
 // route back to the cable; and up again after, with a fresh DHCP request and
 // mDNS announcing itself again.
 static bool join_full(bool quiet);
+static bool learn_mac(void);
 
 #define CHECK_EVERY_US   30000000u
 #define USER_QUIET_US    10000000u
@@ -1251,9 +1265,77 @@ static void say_joined(const char *what)
     K->print(line);
 }
 
-// Until it is back, or somebody asks for another network instead. The wait
-// between attempts doubles to a minute, and the log hears about the first
+// A process with a question of its own in the air is let finish: an RPC starts
+// by emptying the inbox, and the answer thrown away would be somebody else's.
+// Ten seconds at most -- one that goes on asking does not stop the radio.
+static void let_others_finish(void)
+{
+    for (int i = 0; i < 100 && user_wrote_us; i++) {
+        if ((uint32_t)K->time_us() - user_wrote_us > 2000000u) return;
+        ubiqos_sleep(100);
+    }
+}
+
+// Until it is on the network, or somebody asks for another one instead. The
+// wait between attempts doubles to a minute, and the log hears about the first
 // failure and every tenth after it, not each one.
+//
+// Nobody asked for these attempts, so somebody who does ask goes first: while
+// in_background is set a join is taken even though one is being tried, and
+// every wait in here looks for it. `between` is what UBIQOS_SS_EH_JOINED says
+// while waiting: still trying for a network that was lost, which is what its
+// watchers have always seen, and failed for one never reached, so that a
+// program waiting for the first join to be over is not kept waiting.
+//
+// join_state is written before join_wanted is looked at and never after it:
+// a request that lands in between has set it to 1 itself, and must keep it.
+static void until_joined(const char *what, uint32_t between)
+{
+    uint32_t wait_s = 5, attempts = 0;
+    in_background = true;
+    while (!join_wanted) {
+        attempts++;
+        hushed = attempts > 1 && attempts % 10 != 0;
+        join_state = 1;
+        let_others_finish();
+
+        // A chip that has started again is set up from the beginning. It was
+        // only asked to connect, and answered "not initialised" once a minute
+        // for two hours: on 3 Oct 2026 both Challengers' C6 restarted when the
+        // Mac they hung from was unplugged, and neither came back.
+        int got = cp_restarted || !configured ? -1 : associate();
+        if (got < 0) {
+            if (configured && !hushed)
+                K->print("wifi: the radio has started again; setting it up from the beginning\n");
+            cp_restarted = false;
+            got = join_full(true) ? 1 : 0;
+        }
+        if (got > 0 && !sta_mac_known) got = learn_mac() ? 1 : 0;
+        if (got > 0) {
+            sta_lost = false;
+            join_state = 2;
+            if (join_wanted) { join_state = 1; break; }
+            say_joined(what);
+            break;
+        }
+
+        join_state = between;
+        if (join_wanted) { join_state = 1; break; }
+        if (!hushed) {
+            K->print("wifi: not on the network yet; trying every ");
+            K->print_u32(wait_s < 60 ? wait_s * 2 : 60);
+            K->print(" s\n");
+        }
+        for (uint32_t s = 0; s < wait_s && !join_wanted; s++) {
+            if (scan_wanted) { scan_wanted = false; do_scan(); }
+            ubiqos_sleep(1000);
+        }
+        if (wait_s < 60) wait_s *= 2;
+    }
+    hushed = false;
+    in_background = false;
+}
+
 static void rejoin(void)
 {
     join_state = 1;
@@ -1277,34 +1359,7 @@ static void rejoin(void)
         lost_rssi = 0;
     }
     K->print("; joining it again\n");
-    uint32_t wait_s = 5, attempts = 0;
-    for (;;) {
-        if (join_wanted) return;
-        attempts++;
-        // A chip that has started again is set up from the beginning. It was
-        // only asked to connect, and answered "not initialised" once a minute
-        // for two hours: on 3 Oct 2026 both Challengers' C6 restarted when the
-        // Mac they hung from was unplugged, and neither came back.
-        int got = cp_restarted ? -1 : associate();
-        if (got < 0) {
-            cp_restarted = false;
-            K->print("wifi: the radio has started again; setting it up from the beginning\n");
-            got = join_full(true) ? 1 : 0;
-        }
-        if (got > 0) {
-            sta_lost = false;
-            join_state = 2;
-            say_joined("wifi: joined again");
-            return;
-        }
-        if (attempts == 1 || attempts % 10 == 0) {
-            K->print("wifi: not back yet; trying every ");
-            K->print_u32(wait_s < 60 ? wait_s * 2 : 60);
-            K->print(" s\n");
-        }
-        for (uint32_t s = 0; s < wait_s && !join_wanted; s++) ubiqos_sleep(1000);
-        if (wait_s < 60) wait_s *= 2;
-    }
+    until_joined("wifi: joined again", 1);
 }
 
 static void watch_link(void)
@@ -1351,6 +1406,7 @@ static bool join_full(bool quiet)
     uint8_t *body = rbody;
     uint32_t n = 0;
 
+    configured = false;
     if (!radio_prepare()) return false;
 
     {
@@ -1382,6 +1438,7 @@ static bool join_full(bool quiet)
 
     if (!rpc_ok("start", REQ_WIFI_START, body, 0, 15000)) return false;
     radio_started = true;
+    configured = true;
     if (!rpc_ok("connect", REQ_WIFI_CONNECT, body, 0, 15000)) return false;
 
     // And then ASK, because connect does not answer the question.
@@ -1399,6 +1456,7 @@ static bool join_full(bool quiet)
         bool associated = false;
         for (int tries = 0; tries < 40 && !associated; tries++) {
             ubiqos_sleep(500);
+            if (join_wanted) return false;      // somebody asked for another
             if (rpc(REQ_STA_GET_AP_INFO, body, 0, 4000, 0) == 0) associated = true;
         }
         if (!associated) {
@@ -1407,19 +1465,25 @@ static bool join_full(bool quiet)
         }
     }
 
-    // Its own address last, because the network interface cannot be built
-    // without it: the co-processor turns 802.11 into 802.3 using the
-    // address the access point knows, and a netif with any other discards
-    // everything meant for the machine it is part of.
-    n = put_field(body, 1, WIFI_IF_STA);
+    if (!learn_mac()) return false;
+    sta_lost = false;               // the attempts on the way may have said so
+    return true;
+}
+
+// Its own address last, because the network interface cannot be built
+// without it: the co-processor turns 802.11 into 802.3 using the
+// address the access point knows, and a netif with any other discards
+// everything meant for the machine it is part of.
+static bool learn_mac(void)
+{
     uint8_t mac[6];
-    if (rpc(REQ_GET_MAC, body, n, 8000, mac) < 0 || !mac[0]) {
-        K->print("wifi: the chip would not give its address\n");
+    const uint32_t n = put_field(rbody, 1, WIFI_IF_STA);
+    if (rpc(REQ_GET_MAC, rbody, n, 8000, mac) < 0 || !mac[0]) {
+        if (!hushed) K->print("wifi: the chip would not give its address\n");
         return false;
     }
     for (int i = 0; i < 6; i++) sta_mac[i] = mac[i];
     sta_mac_known = true;
-    sta_lost = false;               // the attempts on the way may have said so
     return true;
 }
 
@@ -1427,12 +1491,18 @@ static void join_thread(void)
 {
     for (;;) {
         while (!join_wanted && !scan_wanted) { ubiqos_sleep(50); watch_link(); }
-        if (scan_wanted) { scan_wanted = false; do_scan(); continue; }
+        if (scan_wanted) { scan_wanted = false; let_others_finish(); do_scan(); continue; }
+        const bool stay = join_stay;
         join_wanted = false;
 
-        if (!join_full(false)) { join_state = 3; continue; }
-        join_state = 2;
-        say_joined("wifi: joined");
+        if (join_full(false)) {
+            join_state = 2;
+            say_joined("wifi: joined");
+        } else if (stay) {
+            until_joined("wifi: joined", 3);
+        } else {
+            join_state = 3;
+        }
     }
 }
 
@@ -1658,14 +1728,17 @@ static int32_t eh_setstat(uint32_t code, const void *data, uint32_t len)
         return 0;
     }
 
-    if (code == UBIQOS_SS_EH_JOIN) {
+    if (code == UBIQOS_SS_EH_JOIN || code == UBIQOS_SS_EH_JOIN_STAY) {
         if (len < 3 || len > sizeof(join_creds)) return -1;
-        if (join_state == 1) return -1;                    // already trying
+        // Already trying -- unless it is trying by itself, see until_joined.
+        // That one looks at join_wanted and gives way.
+        if (join_wanted || (join_state == 1 && !in_background)) return -1;
         const char *in = (const char*)data;
         for (uint32_t i = 0; i < len; i++) join_creds[i] = in[i];
         join_creds[sizeof(join_creds) - 1] = 0;
 
         if (!start_radio_thread()) return -1;
+        join_stay = code == UBIQOS_SS_EH_JOIN_STAY;
         // Trying, from THIS moment -- not from whenever the thread next looks.
         //
         // The thread wakes on a fifty millisecond poll and set the state there,

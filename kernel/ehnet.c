@@ -169,7 +169,11 @@ static void on_status(struct netif *n)
 // plane far enough for the chip to know its own address. Before that there is
 // no netif to make: an interface with no hardware address is one that cannot
 // be talked to and cannot say why.
-// Ask the driver to join the network named on the card, once.
+// Ask the driver to join the network named on the card, and to go on trying.
+//
+// Asked once; it is the driver that does not give up. After a power cut in the
+// house the board is up in a second and the access points in minutes, and a
+// join tried once at boot had failed before there was anything to join.
 //
 // The credentials go from the file the kernel read to the driver that speaks
 // to the radio, and through nothing in between. No process sees them, which is
@@ -191,7 +195,7 @@ static void ask_to_join(void)
     while (creds[n] || creds[n + 1]) n++;        // over the NUL between the two
     n += 2;                                     // and the pair of terminators
 
-    if (ubiqos_io_setstat(eh_path, UBIQOS_SS_EH_JOIN, creds, n, KERNEL_PID) < 0)
+    if (ubiqos_io_setstat(eh_path, UBIQOS_SS_EH_JOIN_STAY, creds, n, KERNEL_PID) < 0)
         ubiqos_print("wifi: the driver would not take the card's network\n");
     else
         ubiqos_print("wifi: joining the network named on the card\n");
