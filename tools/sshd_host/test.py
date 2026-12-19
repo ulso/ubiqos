@@ -198,6 +198,11 @@ if PART == "protocol":
     i = x.send(17, b"/" * 20000); t, b = x.read()
     check("a request too long to keep is refused", t == 101 and x.size(b"/sd/log") == 11)
     check("the end of input ends it", x.close() == 0)
+    x = Raw(); h = x.open(b"/sd/half", WR | CR); d = blob(10000)
+    x.p.stdin.write(struct.pack(">IBI", 21 + len(h) + 30000, 6, 99) + struct.pack(">I", len(h)) + h + struct.pack(">QI", 0, 30000) + d)
+    try: x.p.stdin.flush(); x.p.stdin.close(); rc = x.p.wait(8)
+    except subprocess.TimeoutExpired: rc = "never"; x.p.kill()
+    check("so does a write whose data stops in the middle", rc == 0 and get(ROOT + "/sd/half") == d, rc)
 
     # --- a whole copy with the answers left unread, so that everything fills up ---
     big = blob(2_000_000); put(ROOT + "/sd/big", big)
