@@ -1109,6 +1109,17 @@ static bool rename_entry(const char *from, const char *to) {
 
 bool ubiqos_fat_rename(const char *from, const char *to) { return fat_done(rename_entry(from, to)); }
 
+// The next cluster of a file being written, which is a new one where it ends.
+static bool next_or_new(uint32_t *cluster) {
+    uint32_t next = fat_get(*cluster);
+    if (next >= 0x0ffffff8) {
+        next = fat_alloc();
+        if (!next || !fat_put(*cluster, next)) return false;
+    }
+    *cluster = next;
+    return true;
+}
+
 // Write a slice of a file, creating it and extending it as needed. The mirror of
 // ubiqos_fat_read_at, and for the same reason: a process has 4 kB for data and
 // stack, so a utility streams rather than holding a file in memory.
@@ -1148,40 +1159,42 @@ static int32_t write_file(const char *path, uint32_t offset,
 
     // Walk to the cluster holding `offset`, growing the chain where it ends.
     uint32_t cluster = first_cluster;
-    for (uint32_t skip = offset / bytes_per_cluster; skip; skip--) {
-        uint32_t next = fat_get(cluster);
-        if (next >= 0x0ffffff8) {
-            next = fat_alloc();
-            if (!next || !fat_put(cluster, next)) return -1;
-        }
-        cluster = next;
-    }
+    for (uint32_t n = offset / bytes_per_cluster; n; n--)
+        if (!next_or_new(&cluster)) return -1;
 
-    uint32_t pos = offset % bytes_per_cluster, written = 0;
+    uint32_t s = offset % bytes_per_cluster / 512, skip = offset % 512, written = 0;
     while (written < len) {
-        for (uint32_t s = pos / 512; s < sectors_per_cluster && written < len; s++) {
-            uint32_t dlba = cluster_to_lba(cluster) + s;
+        if (s == sectors_per_cluster) {
+            if (!next_or_new(&cluster)) return -1;
+            s = 0;
+        }
+        const uint32_t dlba = cluster_to_lba(cluster) + s++;
 
-            // Read before write: a partial sector must keep the bytes around it.
-            // A whole one has nothing to keep, and reading it first doubled the
-            // card traffic of every file written.
-            const bool whole = pos % 512 == 0 && len - written >= 512;
-            if (!whole && !K->sd_read_block(dlba, sector)) return -1;
-            for (uint32_t i = pos % 512; i < 512 && written < len; i++) {
-                sector[i] = buf[written++];
-            }
+        // Read before write: a partial sector must keep the bytes around it.
+        if (skip || len - written < 512) {
+            if (!K->sd_read_block(dlba, sector)) return -1;
+            for (uint32_t i = skip; i < 512 && written < len; i++) sector[i] = buf[written++];
+            skip = 0;
             if (!K->sd_write_block(dlba, sector)) return -1;
-            pos = 0;
+            continue;
         }
-        pos = 0;
-        if (written < len) {
-            uint32_t next = fat_get(cluster);
-            if (next >= 0x0ffffff8) {
-                next = fat_alloc();
-                if (!next || !fat_put(cluster, next)) return -1;
+
+        // Whole ones have nothing to keep, and go from the caller's buffer, as
+        // many at a time as follow each other on the card. One command for each
+        // was most of the time a copy took.
+        uint32_t run = 1;
+        while (len - written >= (run + 1) * 512) {
+            if (s == sectors_per_cluster) {
+                const uint32_t was = cluster;
+                if (!next_or_new(&cluster)) return -1;
+                s = 0;
+                if (cluster != was + 1) break;
             }
-            cluster = next;
+            run++;
+            s++;
         }
+        if (!K->sd_write_blocks(dlba, buf + written, run)) return -1;
+        written += run * 512;
     }
 
     // The directory entry is written last, so a file only ever claims bytes that

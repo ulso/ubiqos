@@ -7,7 +7,7 @@ and undefined-behaviour sanitizers on.
 ./run.sh /tmp/fat-host
 ```
 
-It counts the sector writes of a few ordinary jobs, then makes four volumes do
+It counts the sector writes of a few ordinary jobs, and the commands they took, then makes four volumes do
 four thousand things each -- files written, grown, renamed and removed, in and
 out of directories -- remembering what should be there. macOS's `fsck_msdos` must
 have nothing to say about them, and macOS must read back the same files. Then

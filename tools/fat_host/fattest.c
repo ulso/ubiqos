@@ -14,21 +14,26 @@
 #include <unistd.h>
 
 static int fd;
-static unsigned long writes, reads, cut;
+static unsigned long writes, commands, reads, cut;
 static const char *doing = "";
 
 int32_t ubiqos_syscall(uint32_t id, uint32_t a, uint32_t b, uint32_t c) { (void)id; (void)a; (void)b; (void)c; abort(); }
 static bool sd_read(uint32_t lba, uint8_t *b) { reads++; return pread(fd, b, 512, (off_t)lba * 512) == 512; }
 static bool sd_write(uint32_t lba, const uint8_t *b) {
-    writes++;
+    writes++; commands++;
     if (cut && writes >= cut) { printf("%s\n", doing); fflush(stdout); _exit(3); }
     return pwrite(fd, b, 512, (off_t)lba * 512) == 512;
+}
+// One command, and the power can go at any sector of it.
+static bool sd_write_run(uint32_t lba, const uint8_t *b, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) { if (i) commands--; if (!sd_write(lba + i, b + i * 512)) return false; }
+    return n != 0;
 }
 static void print(const char *s) { fputs(s, stderr); }
 static void print_u32(uint32_t v) { fprintf(stderr, "%u", v); }
 static const ubiqos_kernel_api_t api = {
     .abi = UBIQOS_KERNEL_API_ABI, .print = print, .print_u32 = print_u32,
-    .sd_read_block = sd_read, .sd_write_block = sd_write,
+    .sd_read_block = sd_read, .sd_write_block = sd_write, .sd_write_blocks = sd_write_run,
 };
 
 #define FILES 60
@@ -113,7 +118,11 @@ static void one(void) {
     if (at + n > f[i].n) f[i].n = at + n;
 }
 
-static void count(const char *what, unsigned long from) { printf("%6lu sector writes  %s\n", writes - from, what); }
+static void count(const char *what) {
+    static unsigned long w, c;
+    printf("%6lu sector writes in %5lu commands  %s\n", writes - w, commands - c, what);
+    w = writes; c = commands;
+}
 
 int main(int argc, char **argv) {
     fd = open(argv[1], O_RDWR);
@@ -121,12 +130,11 @@ int main(int argc, char **argv) {
     if (fd < 0 || !ubiqos_fat_mount()) { puts("FAIL  no volume"); return 1; }
     static uint8_t big[16384];
     if (!strcmp(argv[2], "speed")) {
-        unsigned long w = writes;
         for (uint32_t at = 0; at < 1u << 20; at += sizeof big) if (ubiqos_fat_write_at("/speed", at, big, sizeof big) < 0) die("write", "/speed");
-        count("a megabyte, 16 kB at a time", w); w = writes;
-        ubiqos_fat_remove("/speed"); count("removing it", w); w = writes;
+        count("a megabyte, 16 kB at a time");
+        ubiqos_fat_remove("/speed"); count("removing it");
         for (uint32_t at = 0; at < 65536; at += 512) ubiqos_fat_write_at("/speed", at, big, 512);
-        count("64 kB, 512 bytes at a time", w); ubiqos_fat_remove("/speed");
+        count("64 kB, 512 bytes at a time"); ubiqos_fat_remove("/speed");
         return 0;
     }
     srandom((unsigned)atoi(argv[2]));
