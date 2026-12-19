@@ -1,6 +1,7 @@
 # SSH
 
-A shell on the board, over the network, encrypted and behind a password.
+A shell on the board and its files, over the network, encrypted and behind a
+password.
 
 ```
 $ ssh ulf@192.168.7.1
@@ -49,7 +50,7 @@ decision.
 | host key | `ecdsa-sha2-nistp256` |
 | cipher | `aes256-gcm@openssh.com`, both directions |
 | authentication | `password`, checked in the kernel against the key store |
-| channel | one session, one shell, with the pty the client asks for |
+| channel | one session at a time on a connection: a shell, with the pty the client asks for, or the `sftp` subsystem |
 
 One of each, because a second choice is a second thing to get wrong and every
 OpenSSH client made this decade offers all four.
@@ -72,14 +73,71 @@ seconds a login and 12 kB of sshd. A client without it still gets curve25519.
 the chip's own generator, but the protocol around them is ours. Put it on your
 own network; do not put it on the internet.
 
-## One client at a time
+## Files
 
-sshd serves one connection and then goes back for the next. While somebody is
-logged in, a second `ssh` is accepted by the network stack and then hears
-nothing -- no version line, no password prompt -- until the first session ends
-or the second client gives up. That looks like a server that has hung, and it
-is not one. An `ssh -N` master connection with no session open counts as
-somebody logged in.
+```
+$ scp notes.txt ulf@fruit-jam.local:/sd/
+$ sftp ulf@fruit-jam.local
+$ sshfs ulf@fruit-jam.local:/sd ~/board
+```
+
+SFTP version 3, the one OpenSSH speaks, and so `sftp`, `scp` (which has been
+SFTP underneath since OpenSSH 9) and anything else that does, with the same
+password as the shell. Home is the root of the machine, where the shell also
+starts: `/sd` is the card and `/tmp` the memory disk.
+
+A file is never held whole. A client asks for 32 or 64 kB at a time; the answer
+goes out as it is read from the card, and what is written goes to the card as
+it arrives, through 16 kB -- or 4 kB on a board without the memory for that.
+
+What FAT or the board does not do, and what happens instead:
+
+- **No modification times.** The file server gives none out, so every file says
+  the board's last start, as over [WebDAV](webdav.md). A file changed on the
+  board, and not through this connection, looks unchanged to a client that goes
+  by the time.
+- **Replacing a file by renaming another over it**, which is how editors save,
+  is done in two steps: the old file is moved aside under `.old`, the new one
+  takes its name, and only then does the old one go. The power going between the
+  steps leaves both, under names that say which is which.
+- **Shortening a file** to anything but nothing is done by copying what is
+  kept, up to 256 kB.
+- **No links, no owners, no permissions.** Setting a mode or a time is accepted
+  and does nothing, because refusing makes `scp -p` report an error for a file
+  that arrived whole.
+- **The files with passwords in them** -- `/sd/config.txt`, `/sd/wificfg.txt`
+  and the key file -- can be replaced but not read, as from the shell.
+
+If the card fails in the middle of an answer whose length has already been
+promised, the session ends. There is no way to say "never mind" in SFTP, and a
+short file that looks whole is worse.
+
+## Several clients at a time
+
+Four, each of them a shell or files. Every client has its own state and none of
+them is waited for, so a copy does not hold up somebody's typing. It used to be
+one, and a second `ssh` heard nothing at all until the first had gone.
+
+A client costs about 14 kB while it is connected, and files 20 kB more, so a
+board without PSRAM serves as many as it has room for, which may be one.
+
+When there is no room for one more, those that have been quiet are asked whether
+they are still there. One that does not answer in five seconds -- a Mac that was
+closed, or carried away -- makes way; if all of them answer, the newcomer is
+turned away at once. Nobody is dropped for being quiet alone.
+
+A key exchange is 0.3 seconds of arithmetic at 150 MHz, and everybody waits for
+that. So does a file operation: one client's `mkdir` is done before another's
+key is looked at.
+
+**No new keys in the middle of a session.** OpenSSH asks for them after 64 GB; a
+client set to ask sooner (`RekeyLimit`) is told no and disconnected.
+
+## Testing it without a board
+
+`tools/sshd_host` builds the same source for a Mac against a UbiqOS that is only
+a few hundred lines of C, and runs the machine's own `ssh`, `sftp` and `scp`
+against it. See its README.
 
 ## The host key is derived, not stored
 

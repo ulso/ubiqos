@@ -147,7 +147,7 @@ does the same, with `loadfile` for the ELF and `loadbin` for the image.
 | [docs/design.md](docs/design.md) | the long account: modules, display, console, shell, system calls, audio, pins, interrupts, scheduling |
 | [docs/writing-modules.md](docs/writing-modules.md) | writing a module |
 | [docs/the-sdk.md](docs/the-sdk.md) | building a module or an application outside this tree |
-| [docs/ssh.md](docs/ssh.md) | `sshd`: a shell over SSH, and what it cost to get the signature right |
+| [docs/ssh.md](docs/ssh.md) | `sshd`: a shell and the files over SSH -- `ssh`, `sftp`, `scp`, `sshfs` -- and what it cost to get the signature right |
 | [docs/netcon.md](docs/netcon.md) | `netcon`: the shell over TCP, and the kernel bug it found |
 | [docs/mcp.md](docs/mcp.md) | `mcpd`: the board's programs as tools for an AI agent, setting it up and what to ask |
 | [docs/config.md](docs/config.md) | `/sd/config.txt` and `/sd/wificfg.txt`: name, WiFi, time zone, the cable's address |

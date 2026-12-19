@@ -1894,7 +1894,7 @@ set(UBIQOS_MLKEM768_SOURCES
 # One instance: it listens on one port and serves its sessions itself, and
 # with SINGLE its data can have a fixed place in RAM while its code stays in
 # flash, on a board that sets such a place aside -- see UBIQOS_ATTR_SPLIT.
-ubiqos_add_module(sshd modules/sshd/sshd.c ${UBIQOS_MLKEM768_SOURCES} NEWLIB SINGLE)
+ubiqos_add_module(sshd modules/sshd/sshd.c modules/sshd/sftp.c ${UBIQOS_MLKEM768_SOURCES} NEWLIB SINGLE)
 ubiqos_module_use_tls(sshd)
 ubiqos_module_use_tls(fetch)
 # agent: Claude on the board, with tools to read, write and run -- see

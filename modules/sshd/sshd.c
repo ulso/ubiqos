@@ -3,22 +3,20 @@
 // here for the self-test and nothing else.
 #define MBEDTLS_ALLOW_PRIVATE_ACCESS
 
-#include <string.h>
 #include <stdio.h>
 
-#include "../../common/ubiqos_abi.h"
+#include "sshd.h"
 
 #include "mbedtls/bignum.h"
 #include "mbedtls/ctr_drbg.h"
 #include "mbedtls/ecdsa.h"
 #include "mbedtls/ecp.h"
 #include "mbedtls/entropy.h"
-#include "mbedtls/gcm.h"
 #include "mbedtls/md.h"
 #include "mbedtls/sha256.h"
 #include "../../third_party/mlkem768/api.h"
 
-// sshd -- a shell over SSH.
+// sshd -- a shell and the files, over SSH.
 //
 //   sshd [port]     answer on 22, or where you say
 //
@@ -34,7 +32,8 @@
 //   host key      ecdsa-sha2-nistp256
 //   cipher        aes256-gcm@openssh.com, both directions
 //   auth          password, checked against the key store
-//   channel       one session, one shell, with a pty the client asks for
+//   channel       one session at a time on each connection: a shell, with a
+//                 pty the client asks for, or the sftp subsystem -- sftp.c
 //
 // One of each, because a second choice is a second thing to get wrong and
 // every OpenSSH client made this decade offers all five. A client that offers
@@ -48,7 +47,7 @@
 // all, so neither the host key nor a client key can be one. The host key is
 // ECDSA P-256, which every client accepts.
 //
-// WHAT THIS IS NOT: an audited SSH server. It is a few hundred lines written
+// WHAT THIS IS NOT: an audited SSH server. It is some two thousand lines written
 // against the RFCs by two people who wanted a prompt over the air. The
 // cryptography underneath is mbedTLS and the randomness is the chip's own
 // generator, but the protocol around them is ours, and a protocol is where SSH
@@ -67,26 +66,17 @@ UBIQOS_MEM_SIZE(32768);
 // NUCLEO-H563ZI it left 27 kB for everything else, so a pipe in an ssh session
 // had no room for its second command. Measured there after a login and a
 // session, the heap's high-water mark was 2800 bytes: sshd's large state is
-// static. It was 64 kB, twenty times that, until the Feather STM32F405, whose
+// not in it, but in blocks of the kernel's, one to a client. It was 64 kB, twenty times that, until the Feather STM32F405, whose
 // whole pool is 99 kB: with the 48 kB above it would not start at all. Then 16
 // kB, of which a key exchange used about 2 kB there; now 8, nearly three times
 // the most ever seen. Running out is a malloc that answers NULL and a session
 // that ends, not memory written over -- which is why this can be cut closer
 // than the stack above, where an overflow on the F405 is caught by nothing.
+// Each client beyond the first keeps about 700 bytes here, its two AES keys.
 uint32_t ubiqos_heap_bytes = 8u * 1024u;
 
 #define DEFAULT_PORT 22
 #define NET_WAIT_S   30
-#define PKT_MAX      4096           // what we will read; the channel asks for less
-// The channel's window is exactly the room there is to hold typed input on its
-// way to the shell. It used to be thirty-two kilobytes, given straight back
-// after every packet -- "the board is never the reason a session waits" -- which
-// meant the client could always send, the input had to be pushed into the shell
-// whether it had room or not, and a busy shell stopped sshd dead. Now the client
-// may send no more than fits here, and the window reopens only as the shell
-// takes it.
-#define CHAN_WINDOW  2048
-#define CHAN_PACKET  1024
 
 #define KEY_HOST     "ssh.hostkey"
 #define KEY_PASSWORD "ssh.password"
@@ -107,6 +97,7 @@ uint32_t ubiqos_heap_bytes = 8u * 1024u;
 #define MSG_USERAUTH_SUCCESS 52
 #define MSG_USERAUTH_BANNER  53
 #define MSG_GLOBAL_REQUEST   80
+#define MSG_REQUEST_FAILURE  82
 #define MSG_CHANNEL_OPEN     90
 #define MSG_CHANNEL_OPEN_CONFIRMATION 91
 #define MSG_CHANNEL_OPEN_FAILURE 92
@@ -159,28 +150,8 @@ static void say_num(const char *what, int32_t n) {
     ubiqos_line_flush(UBIQOS_STDOUT, &l);
 }
 
-// --- WRITING AND READING THE WIRE'S TYPES -----------------------------------
-//
-// SSH has four: a byte, a uint32 big-endian, a string with its length in front
-// (which is also how opaque blobs travel), and an mpint -- a big-endian number
-// whose top bit must not be mistaken for a sign, so a zero byte goes in front
-// when it would be.
-
-typedef struct { uint8_t *b; uint32_t cap, n; bool over; } wr_t;
-
-static void w_raw(wr_t *w, const void *p, uint32_t n) {
-    if (w->n + n > w->cap) { w->over = true; return; }
-    memcpy(w->b + w->n, p, n);
-    w->n += n;
-}
-static void w_byte(wr_t *w, uint8_t v) { w_raw(w, &v, 1); }
-static void w_u32(wr_t *w, uint32_t v) {
-    const uint8_t b[4] = { (uint8_t)(v >> 24), (uint8_t)(v >> 16), (uint8_t)(v >> 8), (uint8_t)v };
-    w_raw(w, b, 4);
-}
-static void w_strn(wr_t *w, const void *p, uint32_t n) { w_u32(w, n); w_raw(w, p, n); }
-static void w_str(wr_t *w, const char *s) { w_strn(w, s, (uint32_t)strlen(s)); }
-
+// An mpint -- a big-endian number whose top bit must not be mistaken for a
+// sign, so a zero byte goes in front when it would be.
 static void w_mpint(wr_t *w, const uint8_t *be, uint32_t n) {
     uint32_t i = 0;
     while (i < n && !be[i]) i++;                 // no leading zeroes
@@ -191,30 +162,6 @@ static void w_mpint(wr_t *w, const uint8_t *be, uint32_t n) {
     w_raw(w, be + i, n - i);
 }
 
-typedef struct { const uint8_t *b; uint32_t n, at; bool over; } rd_t;
-
-static uint8_t r_byte(rd_t *r) {
-    if (r->at + 1 > r->n) { r->over = true; return 0; }
-    return r->b[r->at++];
-}
-static uint32_t r_u32(rd_t *r) {
-    if (r->at + 4 > r->n) { r->over = true; r->at = r->n; return 0; }
-    const uint8_t *p = r->b + r->at;
-    r->at += 4;
-    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
-}
-// The string stays where it is; nothing is copied.
-static const uint8_t *r_str(rd_t *r, uint32_t *len) {
-    const uint32_t n = r_u32(r);
-    if (r->over || r->at + n > r->n) { r->over = true; *len = 0; return r->b; }
-    const uint8_t *p = r->b + r->at;
-    r->at += n;
-    *len = n;
-    return p;
-}
-static bool r_is(const uint8_t *p, uint32_t n, const char *s) {
-    return n == strlen(s) && memcmp(p, s, n) == 0;
-}
 // Is this name one of the comma-separated ones the client listed?
 static bool listed(const uint8_t *list, uint32_t n, const char *want) {
     const uint32_t w = (uint32_t)strlen(want);
@@ -229,16 +176,13 @@ static bool listed(const uint8_t *list, uint32_t n, const char *want) {
 }
 
 // --- THE CONNECTION ---------------------------------------------------------
-
-static int32_t sock;
-static uint32_t seq_in, seq_out;
-static bool encrypted;
-static mbedtls_gcm_context gcm_in, gcm_out;
-static uint8_t iv_in[12], iv_out[12];
-
-static uint8_t rxbuf[PKT_MAX];        // one packet as it arrives
-static uint8_t txbuf[PKT_MAX];        // and one being built
-static uint8_t payload[PKT_MAX];      // the packet's contents, unwrapped
+//
+// Nothing here waits. Everything about a connection is in its conn_t, every
+// pass of the main loop does for each one what can be done at that moment, and
+// so a client in the middle of a key exchange, or a copy, or gone quiet with a
+// packet half sent, holds nobody else up. It used to be one client at a time,
+// with every read a wait, and then an sshfs mount would have been the end of
+// logging in.
 
 static mbedtls_entropy_context entropy;
 static mbedtls_ctr_drbg_context drbg;
@@ -289,53 +233,46 @@ static int det_random(void *ctx, unsigned char *out, size_t len) {
     return 0;
 }
 
-// Every socket read goes through here: sockets do not wait, so waiting is done
-// by asking again. Returns false if the peer went away or the patience ran out.
-static bool peer_gone;
+static uint32_t tx_free(const conn_t *c) { return TX_CAP - (c->tx_n - c->tx_at); }
 
-static bool read_exact(uint8_t *out, uint32_t n, uint32_t ms) {
-    uint32_t got = 0;
-    uint32_t waited = 0;
-    while (got < n) {
-        const int32_t r = ubiqos_sock_recv(sock, out + got, n - got);
-        if (r < 0) { peer_gone = true; return false; }
+// What is in tx goes to the network as fast as the network takes it. A client
+// that has taken nothing for half a minute has gone in every way that matters.
+static bool tx_flush(conn_t *c) {
+    bool moved = false;
+    while (c->tx_at < c->tx_n) {
+        const int32_t r = ubiqos_sock_send(c->sock, c->tx + c->tx_at, c->tx_n - c->tx_at);
+        if (r < 0) { c->gone = true; return true; }
         if (r == 0) {
-            if (waited >= ms) return false;
-            ubiqos_sleep(5);
-            waited += 5;
-            continue;
+            const uint32_t now = ubiqos_ticks_now() | 1u;
+            if (!c->tx_stuck) c->tx_stuck = now;
+            else if (now - c->tx_stuck > 30000) {
+                if (debugging) say_num("sshd: nothing sent for 30 s; TCP state", ubiqos_sock_state(c->sock));
+                c->gone = true;
+            }
+            return moved;
         }
-        got += (uint32_t)r;
-        waited = 0;
+        c->tx_at += (uint32_t)r;
+        c->tx_stuck = 0;
+        moved = true;
     }
-    return true;
+    c->tx_at = c->tx_n = 0;
+    return moved;
 }
 
-// A send that cannot go now is asked again, but not for ever: a client that
-// stopped reading for half a minute has gone in every way that matters, and a
-// server stuck here answers nobody else. `sshd -d` says when one takes over a
-// second, because a stall that nobody reports looks like a slow network.
-static bool write_all(const uint8_t *p, uint32_t n) {
-    uint32_t sent = 0;
-    uint32_t waited = 0;
-    bool told = false;
-    while (sent < n) {
-        const int32_t r = ubiqos_sock_send(sock, p + sent, n - sent);
-        if (r < 0) return false;
-        if (r == 0) {
-            if (waited >= 30000) { peer_gone = true; return false; }
-            if (debugging && !told && waited >= 1000) {
-                say_num("sshd: a send has waited a second; TCP state", ubiqos_sock_state(sock));
-                told = true;
-            }
-            ubiqos_sleep(5);
-            waited += 5;
-            continue;
-        }
-        sent += (uint32_t)r;
-        waited = 0;
+static uint8_t *tx_take(conn_t *c, uint32_t n) {
+    if (n > tx_free(c)) {                        // everyone asks for room first
+        say("sshd: no room for a packet -- ending the session\r\n");
+        c->gone = true;
+        return NULL;
     }
-    return true;
+    if (n > TX_CAP - c->tx_n) {
+        memmove(c->tx, c->tx + c->tx_at, c->tx_n - c->tx_at);
+        c->tx_n -= c->tx_at;
+        c->tx_at = 0;
+    }
+    uint8_t *p = c->tx + c->tx_n;
+    c->tx_n += n;
+    return p;
 }
 
 // The nonce is the derived IV with its last eight bytes counting packets. It
@@ -345,102 +282,108 @@ static void bump(uint8_t iv[12]) {
     for (int i = 11; i >= 4; i--) if (++iv[i]) break;
 }
 
-// One packet out: length, padding length, the payload, random padding. Plain
-// until NEWKEYS, and after it the length is the only thing still in the clear
-// -- GCM authenticates it as additional data rather than hiding it.
-static bool send_packet(const uint8_t *pl, uint32_t n) {
-    const uint32_t block = encrypted ? 16u : 8u;
-    uint32_t pad = block - ((encrypted ? (1 + n) : (4 + 1 + n)) % block);
+// One packet out: length, padding length, the payload -- in two parts, so that
+// a file's bytes are copied once -- and random padding. Plain until NEWKEYS,
+// and after it the length is the only thing still in the clear: GCM
+// authenticates it as additional data rather than hiding it.
+static bool send_parts(conn_t *c, const void *a, uint32_t an, const void *d, uint32_t dn) {
+    if (c->gone) return false;
+    const uint32_t n = an + dn;
+    const uint32_t block = c->enc_out ? 16u : 8u;
+    uint32_t pad = block - ((c->enc_out ? (1 + n) : (4 + 1 + n)) % block);
     if (pad < 4) pad += block;
     const uint32_t len = 1 + n + pad;
-    if (4 + len + 16 > PKT_MAX) return false;
 
-    txbuf[0] = (uint8_t)(len >> 24); txbuf[1] = (uint8_t)(len >> 16);
-    txbuf[2] = (uint8_t)(len >> 8);  txbuf[3] = (uint8_t)len;
-    txbuf[4] = (uint8_t)pad;
-    memcpy(txbuf + 5, pl, n);
-    if (mbedtls_ctr_drbg_random(&drbg, txbuf + 5 + n, pad) != 0) return false;
+    uint8_t *p = tx_take(c, 4 + len + (c->enc_out ? 16u : 0u));
+    if (!p) return false;
+    p[0] = (uint8_t)(len >> 24); p[1] = (uint8_t)(len >> 16);
+    p[2] = (uint8_t)(len >> 8);  p[3] = (uint8_t)len;
+    p[4] = (uint8_t)pad;
+    memcpy(p + 5, a, an);
+    if (dn) memcpy(p + 5 + an, d, dn);
+    if (mbedtls_ctr_drbg_random(&drbg, p + 5 + n, pad) != 0) { c->gone = true; return false; }
+    if (!c->enc_out) return true;
 
-    seq_out++;
-    if (!encrypted) return write_all(txbuf, 4 + len);
-
-    uint8_t out[PKT_MAX], tag[16];
-    if (mbedtls_gcm_crypt_and_tag(&gcm_out, MBEDTLS_GCM_ENCRYPT, len,
-                                  iv_out, sizeof iv_out, txbuf, 4,
-                                  txbuf + 4, out, 16, tag) != 0) return false;
-    bump(iv_out);
-    memcpy(txbuf + 4, out, len);
-    memcpy(txbuf + 4 + len, tag, 16);
-    return write_all(txbuf, 4 + len + 16);
-}
-
-// And one in. The payload is left in `payload`, its length in *out_len.
-//
-// The four bytes of length are kept across calls. The session loop asks with
-// no patience at all, and a header that had arrived in part used to be read,
-// found short, and dropped -- after which every length was read from the
-// middle of something else. Once the length is in, the rest is owed, and a
-// stream that cannot deliver it or does not decrypt is finished: peer_gone
-// says so, rather than the caller taking it for "nothing yet" and waiting on
-// a connection that can never make sense again.
-static uint8_t head[4];
-static uint32_t head_n;
-
-static bool recv_packet(uint32_t *out_len, uint32_t ms) {
-    uint32_t waited = 0;
-    while (head_n < 4) {
-        const int32_t r = ubiqos_sock_recv(sock, head + head_n, 4 - head_n);
-        if (r < 0) { peer_gone = true; return false; }
-        if (r == 0) {
-            if (waited >= ms) return false;
-            ubiqos_sleep(5);
-            waited += 5;
-            continue;
-        }
-        head_n += (uint32_t)r;
-        waited = 0;
-    }
-    head_n = 0;
-    const uint32_t len = ((uint32_t)head[0] << 24) | ((uint32_t)head[1] << 16)
-                       | ((uint32_t)head[2] << 8) | head[3];
-    if (len < 8 || len > PKT_MAX - 32) { peer_gone = true; return false; }
-
-    if (!encrypted) {
-        if (!read_exact(rxbuf, len, 5000)) { peer_gone = true; return false; }
-        const uint32_t pad = rxbuf[0];
-        if (pad + 1 > len) { peer_gone = true; return false; }
-        *out_len = len - pad - 1;
-        memcpy(payload, rxbuf + 1, *out_len);
-        seq_in++;
-        return true;
-    }
-
-    uint8_t tag[16];
-    if (!read_exact(rxbuf, len, 5000) || !read_exact(tag, 16, 5000)) { peer_gone = true; return false; }
-    uint8_t plain[PKT_MAX];
-    if (mbedtls_gcm_auth_decrypt(&gcm_in, len, iv_in, sizeof iv_in, head, 4,
-                                 tag, 16, rxbuf, plain) != 0) {
-        say("sshd: a packet did not decrypt -- ending the session\r\n");
-        peer_gone = true;
-        return false;
-    }
-    bump(iv_in);
-    const uint32_t pad = plain[0];
-    if (pad + 1 > len) { peer_gone = true; return false; }
-    *out_len = len - pad - 1;
-    memcpy(payload, plain + 1, *out_len);
-    seq_in++;
+    if (mbedtls_gcm_crypt_and_tag(&c->gcm_out, MBEDTLS_GCM_ENCRYPT, len,
+                                  c->iv_out, sizeof c->iv_out, p, 4,
+                                  p + 4, p + 4, 16, p + 4 + len) != 0) { c->gone = true; return false; }
+    bump(c->iv_out);
     return true;
 }
 
-static void disconnect(uint32_t reason, const char *why) {
+static bool send_packet(conn_t *c, const uint8_t *pl, uint32_t n) { return send_parts(c, pl, n, NULL, 0); }
+
+// Take what has arrived. True if anything had.
+static bool rx_fill(conn_t *c) {
+    if (c->rx_at == c->rx_n) c->rx_at = c->rx_n = RX_HEAD;
+    else if (RX_CAP - c->rx_at < PKT_MAX) {
+        memmove(c->rx + RX_HEAD, c->rx + c->rx_at, c->rx_n - c->rx_at);
+        c->rx_n -= c->rx_at - RX_HEAD;
+        c->rx_at = RX_HEAD;
+    }
+    if (c->rx_n == RX_CAP) return false;
+    const int32_t r = ubiqos_sock_recv(c->sock, c->rx + c->rx_n, RX_CAP - c->rx_n);
+    if (r < 0) { c->gone = true; return false; }
+    if (r == 0) return false;
+    c->rx_n += (uint32_t)r;
+    c->heard = ubiqos_ticks_now();
+    return true;
+}
+
+// The next whole packet in rx, opened: its payload, which stays where it is
+// until rx_fill is called again. NULL when there is none yet.
+//
+// It is decrypted where it lies. mbedTLS allows that only if what comes out
+// trails what goes in by eight bytes, which is what RX_HEAD is for: the four
+// bytes of length and whatever was in front of them are written over, and both
+// have been read by then.
+static const uint8_t *open_packet(conn_t *c, uint32_t *out_len) {
+    const uint32_t have = c->rx_n - c->rx_at;
+    if (have < 4) return NULL;
+    uint8_t *p = c->rx + c->rx_at;
+    const uint32_t len = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+    if (len < 8 || len > PKT_MAX - 20 || (c->enc_in && len % 16u)) {
+        say("sshd: a packet of an impossible length -- ending the session\r\n");
+        c->gone = true;
+        return NULL;
+    }
+    const uint32_t all = 4 + len + (c->enc_in ? 16u : 0u);
+    if (have < all) return NULL;
+
+    uint8_t *plain = p + 4;
+    if (c->enc_in) {
+        plain = p + 4 - RX_HEAD;
+        if (mbedtls_gcm_auth_decrypt(&c->gcm_in, len, c->iv_in, sizeof c->iv_in, p, 4,
+                                     p + 4 + len, 16, p + 4, plain) != 0) {
+            say("sshd: a packet did not decrypt -- ending the session\r\n");
+            c->gone = true;
+            return NULL;
+        }
+        bump(c->iv_in);
+    }
+    c->rx_at += all;
+    c->seq_in++;
+    const uint32_t pad = plain[0];
+    if (pad + 1 >= len) { c->gone = true; return NULL; }     // nothing in it at all
+    *out_len = len - pad - 1;
+    return plain + 1;
+}
+
+static void enter(conn_t *c, uint8_t state) {
+    c->state = state;
+    c->since = ubiqos_ticks_now();
+}
+
+static void disconnect(conn_t *c, uint32_t reason, const char *why) {
     uint8_t b[256];
     wr_t w = { b, sizeof b, 0, false };
     w_byte(&w, MSG_DISCONNECT);
     w_u32(&w, reason);
     w_str(&w, why);
     w_str(&w, "");
-    send_packet(b, w.n);
+    send_packet(c, b, w.n);
+    tx_flush(c);
+    c->gone = true;
 }
 
 // --- THE HOST KEY -----------------------------------------------------------
@@ -680,12 +623,8 @@ static uint32_t host_sign(const uint8_t h[32], uint8_t *out, uint32_t cap) {
 
 // --- KEY EXCHANGE -----------------------------------------------------------
 
-static uint8_t session_id[32];
-static bool have_session_id;
-
-// The key exchange this connection uses, settled by client_agrees.
+// The key exchange a connection uses, settled by client_agrees.
 enum { KEX_NONE, KEX_C25519, KEX_MLKEM };
-static uint32_t kex_alg;
 
 // Ours, most wanted first. The hybrid is ML-KEM-768 and X25519 together, so a
 // flaw in either leaves the other standing.
@@ -712,7 +651,7 @@ static void kexinit_payload(wr_t *w) {
 
 // What the client offered, checked one list at a time so that a refusal can
 // say which one it was.
-static bool client_agrees(const uint8_t *p, uint32_t n) {
+static bool client_agrees(conn_t *c, const uint8_t *p, uint32_t n) {
     rd_t r = { p, n, 0, false };
     r_byte(&r);                              // the message number
     r.at += 16;                              // the cookie
@@ -720,19 +659,19 @@ static bool client_agrees(const uint8_t *p, uint32_t n) {
     const uint8_t *kex = r_str(&r, &len);
     // RFC 4253: the first of the CLIENT's that we have too. A client lists
     // what it prefers first, and OpenSSH prefers the hybrid.
-    kex_alg = KEX_NONE;
-    for (uint32_t i = 0; !r.over && i < len && kex_alg == KEX_NONE; ) {
+    c->kex_alg = KEX_NONE;
+    for (uint32_t i = 0; !r.over && i < len && c->kex_alg == KEX_NONE; ) {
         uint32_t j = i;
         while (j < len && kex[j] != ',') j++;
         const uint8_t *name = kex + i;
         const uint32_t nl = j - i;
-        if (nl == 21 && memcmp(name, "mlkem768x25519-sha256", 21) == 0) kex_alg = KEX_MLKEM;
+        if (nl == 21 && memcmp(name, "mlkem768x25519-sha256", 21) == 0) c->kex_alg = KEX_MLKEM;
         else if ((nl == 17 && memcmp(name, "curve25519-sha256", 17) == 0) ||
                  (nl == 28 && memcmp(name, "curve25519-sha256@libssh.org", 28) == 0))
-            kex_alg = KEX_C25519;
+            c->kex_alg = KEX_C25519;
         i = j + 1;
     }
-    if (kex_alg == KEX_NONE) {
+    if (c->kex_alg == KEX_NONE) {
         say("sshd: the client will do neither mlkem768x25519-sha256 nor curve25519-sha256\r\n");
         return false;
     }
@@ -760,7 +699,7 @@ static void hash_string(mbedtls_sha256_context *c, const void *p, uint32_t n) {
 }
 
 // One of the six keys the exchange makes, as much of it as is asked for.
-static bool derive_key(char which, const uint8_t *kmp, uint32_t kmplen,
+static void derive_key(const conn_t *conn, char which, const uint8_t *kmp, uint32_t kmplen,
                        const uint8_t h[32], uint8_t *out, uint32_t need) {
     uint8_t block[32];
     mbedtls_sha256_context c;
@@ -769,7 +708,7 @@ static bool derive_key(char which, const uint8_t *kmp, uint32_t kmplen,
     mbedtls_sha256_update(&c, kmp, kmplen);
     mbedtls_sha256_update(&c, h, 32);
     mbedtls_sha256_update(&c, (const uint8_t *)&which, 1);
-    mbedtls_sha256_update(&c, session_id, 32);
+    mbedtls_sha256_update(&c, conn->session_id, 32);
     mbedtls_sha256_finish(&c, block);
     mbedtls_sha256_free(&c);
 
@@ -787,7 +726,6 @@ static bool derive_key(char which, const uint8_t *kmp, uint32_t kmplen,
         memcpy(out + have, block, take);
         have += take;
     }
-    return true;
 }
 
 // ML-KEM wants random bytes through PQClean's name for them, and gets them
@@ -813,19 +751,46 @@ static bool mlkem_key_ok(const uint8_t *pk) {
     return true;
 }
 
-static bool do_kex(const char *client_version, const uint8_t *ic, uint32_t iclen,
-                   const uint8_t *is, uint32_t islen) {
-    uint32_t n;
-    if (!recv_packet(&n, 10000) || payload[0] != MSG_KEX_ECDH_INIT) {
-        say("sshd: no ECDH init\r\n");
-        return false;
+static void on_kexinit(conn_t *c, const uint8_t *p, uint32_t n) {
+    if (p[0] != MSG_KEXINIT || n > sizeof c->u.kex.theirs) {
+        say("sshd: no KEXINIT from the client\r\n");
+        c->gone = true;
+        return;
     }
-    rd_t r = { payload, n, 1, false };
+    memcpy(c->u.kex.theirs, p, n);
+    c->u.kex.theirs_n = n;
+    if (!client_agrees(c, c->u.kex.theirs, n)) { disconnect(c, 3, "no algorithm in common"); return; }
+    enter(c, ST_ECDH);
+}
+
+// The client's half of the exchange: ours goes back, signed, and the keys both
+// ends now have are ready. Ours are used from the next packet out, the
+// client's from its NEWKEYS.
+//
+// This is the one long piece of arithmetic here, some 0.3 s at 150 MHz, and
+// the others wait for it.
+static bool exchange(conn_t *c, const uint8_t *p, uint32_t n);
+
+static void on_ecdh(conn_t *c, const uint8_t *p, uint32_t n) {
+    if (p[0] != MSG_KEX_ECDH_INIT) {
+        say("sshd: no ECDH init\r\n");
+        c->gone = true;
+    } else if (!exchange(c, p, n)) {
+        say("sshd: the key exchange failed\r\n");
+        c->gone = true;
+    } else {
+        enter(c, ST_NEWKEYS);
+    }
+}
+
+static bool exchange(conn_t *conn, const uint8_t *p, uint32_t n) {
+    uint32_t t0 = ubiqos_ticks_now();
+    rd_t r = { p, n, 1, false };
     uint32_t qclen;
     const uint8_t *qc = r_str(&r, &qclen);
     // For the hybrid, the client's ML-KEM encapsulation key and then its
     // X25519 point, in one string; for plain curve25519, the point alone.
-    const uint32_t pqlen = kex_alg == KEX_MLKEM ? MLKEM_PK : 0;
+    const uint32_t pqlen = conn->kex_alg == KEX_MLKEM ? MLKEM_PK : 0;
     if (r.over || qclen != pqlen + 32) {
         say(pqlen ? "sshd: an ML-KEM-768 and X25519 key share is 1216 bytes\r\n"
                   : "sshd: a curve25519 point is 32 bytes\r\n");
@@ -882,7 +847,7 @@ static bool do_kex(const char *client_version, const uint8_t *ic, uint32_t iclen
         uint32_t qslen = 32;
         uint8_t kmp[40];
         wr_t kw = { kmp, sizeof kmp, 0, false };
-        if (kex_alg == KEX_MLKEM) {
+        if (conn->kex_alg == KEX_MLKEM) {
             uint8_t ss[MLKEM_SS], both[MLKEM_SS + 32], k[32];
             if (PQCLEAN_MLKEM768_CLEAN_crypto_kem_enc(qs, ss, qc) != 0) goto out;
             memcpy(qs + MLKEM_CT, qsb, 32);
@@ -913,10 +878,10 @@ static bool do_kex(const char *client_version, const uint8_t *ic, uint32_t iclen
         mbedtls_sha256_context c;
         mbedtls_sha256_init(&c);
         mbedtls_sha256_starts(&c, 0);
-        hash_string(&c, client_version, (uint32_t)strlen(client_version));
+        hash_string(&c, conn->u.kex.version, conn->u.kex.version_n);
         hash_string(&c, VERSION, (uint32_t)strlen(VERSION));
-        hash_string(&c, ic, iclen);
-        hash_string(&c, is, islen);
+        hash_string(&c, conn->u.kex.theirs, conn->u.kex.theirs_n);
+        hash_string(&c, conn->u.kex.ours, conn->u.kex.ours_n);
         hash_string(&c, ks, kslen);
         hash_string(&c, qc, qclen);
         hash_string(&c, qs, qslen);
@@ -925,14 +890,9 @@ static bool do_kex(const char *client_version, const uint8_t *ic, uint32_t iclen
         mbedtls_sha256_free(&c);
 
         say_hex("H   ", h, 32);
-        if (!have_session_id) { memcpy(session_id, h, 32); have_session_id = true; }
+        memcpy(conn->session_id, h, 32);
 
-        // Each step that can fail says so under -d, with how long it took: a
-        // failure here once took forty-five seconds to report and gave no
-        // hint of which of the three it was.
-        uint32_t t0 = ubiqos_ticks_now();
         const uint32_t siglen = host_sign(h, sig, sizeof sig);
-        if (debugging) say_num("sshd: signed, ms", (int32_t)(ubiqos_ticks_now() - t0));
         if (!siglen) { say("sshd: the host key would not sign\r\n"); goto out; }
 
         static uint8_t out_pkt[1536];         // the hybrid's reply is 1.3 kB
@@ -941,56 +901,25 @@ static bool do_kex(const char *client_version, const uint8_t *ic, uint32_t iclen
         w_strn(&w, ks, kslen);
         w_strn(&w, qs, qslen);
         w_strn(&w, sig, siglen);
-        t0 = ubiqos_ticks_now();
         const uint8_t newkeys = MSG_NEWKEYS;
-        if (w.over || !send_packet(out_pkt, w.n) || !send_packet(&newkeys, 1)) {
-            say_num("sshd: the reply would not go; TCP state", ubiqos_sock_state(sock));
-            goto out;
-        }
-        if (debugging) say_num("sshd: reply sent, ms", (int32_t)(ubiqos_ticks_now() - t0));
-        if (!recv_packet(&n, 10000)) {
-            // Which is not the same as the wrong message, and saying so cost
-            // an hour: the buffer still held the LAST packet, so a client that
-            // had given up and gone looked like one repeating itself.
-            say("sshd: nothing came back where NEWKEYS should have been --\r\n"
-                "      the client did not like the key exchange\r\n");
-            goto out;
-        }
-        if (payload[0] != MSG_NEWKEYS) {
-            say_num("sshd: expected NEWKEYS, got message", (int32_t)payload[0]);
-            if (payload[0] == MSG_DISCONNECT) {
-                rd_t dr = { payload, n, 1, false };
-                r_u32(&dr);
-                uint32_t wl;
-                const uint8_t *why = r_str(&dr, &wl);
-                char txt[160];
-                uint32_t k = 0;
-                while (k < wl && k < sizeof txt - 1) { txt[k] = (char)why[k]; k++; }
-                txt[k] = 0;
-                say("sshd: the client said: ");
-                say(txt);
-                say("\r\n");
-            }
-            goto out;
-        }
+        if (w.over || !send_packet(conn, out_pkt, w.n) || !send_packet(conn, &newkeys, 1)) goto out;
+        if (debugging) say_num("sshd: key exchange, ms", (int32_t)(ubiqos_ticks_now() - t0));
 
         // Six keys come out of this; an AEAD cipher uses four of them.
         uint8_t iv_c2s[12], iv_s2c[12], key_c2s[32], key_s2c[32];
-        derive_key('A', kmp, kw.n, h, iv_c2s, sizeof iv_c2s);
-        derive_key('B', kmp, kw.n, h, iv_s2c, sizeof iv_s2c);
-        derive_key('C', kmp, kw.n, h, key_c2s, sizeof key_c2s);
-        derive_key('D', kmp, kw.n, h, key_s2c, sizeof key_s2c);
+        derive_key(conn, 'A', kmp, kw.n, h, iv_c2s, sizeof iv_c2s);
+        derive_key(conn, 'B', kmp, kw.n, h, iv_s2c, sizeof iv_s2c);
+        derive_key(conn, 'C', kmp, kw.n, h, key_c2s, sizeof key_c2s);
+        derive_key(conn, 'D', kmp, kw.n, h, key_s2c, sizeof key_s2c);
 
-        mbedtls_gcm_init(&gcm_in);
-        mbedtls_gcm_init(&gcm_out);
-        if (mbedtls_gcm_setkey(&gcm_in, MBEDTLS_CIPHER_ID_AES, key_c2s, 256) != 0) goto out;
-        if (mbedtls_gcm_setkey(&gcm_out, MBEDTLS_CIPHER_ID_AES, key_s2c, 256) != 0) goto out;
-        memcpy(iv_in, iv_c2s, 12);
-        memcpy(iv_out, iv_s2c, 12);
+        if (mbedtls_gcm_setkey(&conn->gcm_in, MBEDTLS_CIPHER_ID_AES, key_c2s, 256) != 0) goto out;
+        if (mbedtls_gcm_setkey(&conn->gcm_out, MBEDTLS_CIPHER_ID_AES, key_s2c, 256) != 0) goto out;
+        memcpy(conn->iv_in, iv_c2s, 12);
+        memcpy(conn->iv_out, iv_s2c, 12);
         memset(key_c2s, 0, sizeof key_c2s);
         memset(key_s2c, 0, sizeof key_s2c);
         memset(kb, 0, sizeof kb);
-        encrypted = true;
+        conn->enc_out = true;
         ok = true;
     }
 
@@ -1021,52 +950,129 @@ static bool password_ok(const uint8_t *p, uint32_t n) {
     return rc == 0;
 }
 
-static bool do_userauth(void) {
-    for (;;) {
-        uint32_t n;
-        if (!recv_packet(&n, 60000)) return false;
-        const uint8_t msg = payload[0];
+// No free guessing rate: a wrong password is answered a second later. The
+// second is everybody's -- the next wrong one, on any connection, is answered a
+// second after that -- or four connections would be four times the guesses.
+static uint32_t refuse_next;
 
-        if (msg == MSG_SERVICE_REQUEST) {
-            rd_t r = { payload, n, 1, false };
-            uint32_t sl;
-            const uint8_t *s = r_str(&r, &sl);
-            if (!r_is(s, sl, "ssh-userauth")) { disconnect(7, "only ssh-userauth"); return false; }
-            uint8_t b[64];
-            wr_t w = { b, sizeof b, 0, false };
-            w_byte(&w, MSG_SERVICE_ACCEPT);
-            w_str(&w, "ssh-userauth");
-            if (!send_packet(b, w.n)) return false;
-            continue;
-        }
+static void refuse_auth(conn_t *c) {
+    uint8_t b[64];
+    wr_t w = { b, sizeof b, 0, false };
+    w_byte(&w, MSG_USERAUTH_FAILURE);
+    w_str(&w, "password");
+    w_byte(&w, 0);
+    send_packet(c, b, w.n);
+}
 
-        if (msg != MSG_USERAUTH_REQUEST) continue;   // IGNORE, DEBUG and the like
-
-        rd_t r = { payload, n, 1, false };
-        uint32_t ul, svl, ml;
-        r_str(&r, &ul);                              // the user name, which we do not use
-        r_str(&r, &svl);
-        const uint8_t *method = r_str(&r, &ml);
-
-        if (r_is(method, ml, "password")) {
-            r_byte(&r);                              // FALSE: not a change of password
-            uint32_t pl;
-            const uint8_t *pw = r_str(&r, &pl);
-            if (!r.over && password_ok(pw, pl)) {
-                const uint8_t ok = MSG_USERAUTH_SUCCESS;
-                say("sshd: let in\r\n");
-                return send_packet(&ok, 1);
-            }
-            ubiqos_sleep(1000);                      // no free guessing rate
-            say("sshd: wrong password\r\n");
-        }
-
+static void on_auth(conn_t *c, const uint8_t *p, uint32_t n) {
+    c->since = ubiqos_ticks_now();
+    if (p[0] == MSG_SERVICE_REQUEST) {
+        rd_t r = { p, n, 1, false };
+        uint32_t sl;
+        const uint8_t *s = r_str(&r, &sl);
+        if (!r_is(s, sl, "ssh-userauth")) { disconnect(c, 7, "only ssh-userauth"); return; }
         uint8_t b[64];
         wr_t w = { b, sizeof b, 0, false };
-        w_byte(&w, MSG_USERAUTH_FAILURE);
-        w_str(&w, "password");
-        w_byte(&w, 0);
-        if (!send_packet(b, w.n)) return false;
+        w_byte(&w, MSG_SERVICE_ACCEPT);
+        w_str(&w, "ssh-userauth");
+        send_packet(c, b, w.n);
+        return;
+    }
+    if (p[0] != MSG_USERAUTH_REQUEST) return;
+
+    rd_t r = { p, n, 1, false };
+    uint32_t ul, svl, ml;
+    r_str(&r, &ul);                              // the user name, which we do not use
+    r_str(&r, &svl);
+    const uint8_t *method = r_str(&r, &ml);
+    if (!r_is(method, ml, "password")) { refuse_auth(c); return; }
+
+    r_byte(&r);                                  // FALSE: not a change of password
+    uint32_t pl;
+    const uint8_t *pw = r_str(&r, &pl);
+    if (!r.over && password_ok(pw, pl)) {
+        const uint8_t ok = MSG_USERAUTH_SUCCESS;
+        say("sshd: let in\r\n");
+        send_packet(c, &ok, 1);
+        enter(c, ST_SESSION);
+        return;
+    }
+    say("sshd: wrong password\r\n");
+    const uint32_t now = ubiqos_ticks_now();
+    if ((int32_t)(refuse_next - now) < 0 || refuse_next - now > 60000) refuse_next = now;
+    refuse_next += 1000;
+    c->refuse = true;
+    c->refuse_at = refuse_next;
+}
+
+// --- THE CHANNEL --------------------------------------------------------------
+
+uint32_t chan_room(const conn_t *c) {
+    // Whole packets only: a channel that sent whatever there was room for at
+    // that moment would answer a busy network with ever smaller pieces.
+    if (c->gone || c->chan == CH_NONE || tx_free(c) < PKT_MAX) return 0;
+    uint32_t n = c->chan_window < c->chan_packet ? c->chan_window : c->chan_packet;
+    return n < DATA_MAX ? n : DATA_MAX;
+}
+
+bool chan_send(conn_t *c, const void *p, uint32_t n) {
+    if (!n) return true;
+    if (n > chan_room(c)) return false;
+    uint8_t b[16];
+    wr_t w = { b, sizeof b, 0, false };
+    w_byte(&w, MSG_CHANNEL_DATA);
+    w_u32(&w, c->chan_id);
+    w_u32(&w, n);
+    c->chan_window -= n;
+    return send_parts(c, b, w.n, p, n);
+}
+
+void inq_take(conn_t *c, uint32_t n) {
+    c->inq_at += n;
+    c->credit += n;
+    if (c->inq_at == c->inq_n) c->inq_at = c->inq_n = 0;
+}
+
+// The window reopens by what has been taken, a quarter of it at a time: a
+// packet back for every key was as much work as the key.
+static void give_credit(conn_t *c) {
+    if (c->chan == CH_NONE || c->credit < c->inq_cap / 4 || tx_free(c) < 128) return;
+    uint8_t b[16];
+    wr_t w = { b, sizeof b, 0, false };
+    w_byte(&w, MSG_CHANNEL_WINDOW_ADJUST);
+    w_u32(&w, c->chan_id);
+    w_u32(&w, c->credit);
+    c->credit = 0;
+    send_packet(c, b, w.n);
+}
+
+// Typed, or sent: into the queue. It used to be pushed straight into the shell
+// whether it had room or not, and a busy shell stopped sshd dead; now the
+// client may send no more than fits here, and one that does is not keeping to
+// the window it was given.
+static void queue_input(conn_t *c, const uint8_t *d, uint32_t n) {
+    if (n > c->inq_cap - c->inq_n) {
+        memmove(c->inq, c->inq + c->inq_at, c->inq_n - c->inq_at);
+        c->inq_n -= c->inq_at;
+        c->inq_at = 0;
+    }
+    if (n > c->inq_cap - c->inq_n) { disconnect(c, 2, "more than the window"); return; }
+    if (c->chan != CH_SHELL) {
+        memcpy(c->inq + c->inq_n, d, n);
+        c->inq_n += n;
+        return;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        // Ctrl-C is the kernel's to decide, as it is on a console: a command in
+        // front is ended and the key is gone; nothing in front, or a program
+        // like Atto that took the key for itself, and it is passed on as input.
+        // It was sent inside the window like any byte, so it is given back too.
+        if (d[i] == 3 && ubiqos_interrupt(c->pair) == 1) {
+            c->credit++;
+            c->intr_echo = true;
+            continue;
+        }
+        c->inq[c->inq_n++] = d[i];
     }
 }
 
@@ -1074,16 +1080,15 @@ static bool do_userauth(void) {
 //
 // The same two pipes netcon uses. A process with a pipe on descriptor 0 cannot
 // tell it from a serial port, so `sh` needs to know nothing about any of this.
-
-static int32_t pair[2], shell_pid = -1;   // pair[0] is ours, pair[1] the shell's
-
+//
 // The shell gets a TERMINAL, not two pipes: 0, 1 and 2 all name one end of a
 // two-way pair, and the other end is this program. That is what the console
 // gives a shell on the screen, and programs rely on it -- `more` prints its
 // prompt on descriptor 2 and reads the key from descriptor 2, and with a pipe
 // there it printed on the board's own screen and waited for the board's own
 // keyboard.
-static bool start_shell(void) {
+static bool start_shell(conn_t *c) {
+    int32_t pair[2];                             // pair[0] is ours, pair[1] the shell's
     if (ubiqos_pipepair(pair) < 0) return false;
 
     // Borrowed for the moment of the exec, as `sh` itself does for `>`.
@@ -1093,7 +1098,7 @@ static bool start_shell(void) {
     ubiqos_dup(pair[1], UBIQOS_STDIN);
     ubiqos_dup(pair[1], UBIQOS_STDOUT);
     ubiqos_dup(pair[1], UBIQOS_STDERR);
-    shell_pid = ubiqos_exec("sh", "");
+    c->shell_pid = ubiqos_exec("sh", "");
     ubiqos_dup(s0, UBIQOS_STDIN);
     ubiqos_dup(s1, UBIQOS_STDOUT);
     ubiqos_dup(s2, UBIQOS_STDERR);
@@ -1104,18 +1109,19 @@ static bool start_shell(void) {
     // Our copy of the shell's end. It has to go, or closing the connection
     // leaves the shell with a writer that never stops writing.
     ubiqos_close(pair[1]);
-    return shell_pid >= 0;
+    if (c->shell_pid < 0) { ubiqos_close(pair[0]); return false; }
+    c->pair = pair[0];
+    return true;
 }
 
-static bool shell_alive(void) {
+static bool shell_alive(const conn_t *c) {
     for (uint32_t s = 0; s < UBIQOS_PS_SLOTS; s++) {
         ubiqos_psinfo_t p;
         if (ubiqos_psinfo(s, &p) != 0) continue;
-        if ((int32_t)p.pid == shell_pid) return p.state != UBIQOS_PS_ZOMBIE;
+        if ((int32_t)p.pid == c->shell_pid) return p.state != UBIQOS_PS_ZOMBIE;
     }
     return false;
 }
-
 
 // A newline on its own moves down but not back: the console's driver turns LF
 // into CR LF and a pipe does not, so a shell whose output looks right on the
@@ -1132,407 +1138,520 @@ static uint32_t crlf(const uint8_t *in, uint32_t n, uint8_t *out, uint32_t cap) 
     return k;
 }
 
-static uint32_t chan_id;              // the client's number for it
-static uint32_t chan_window;          // how much it will take before saying more
-static uint32_t our_window;
-
-// Input on its way to the shell, and the one size report still to be told.
+// Give the shell what it has room for, and never wait for it.
 //
-// Typed bytes wait here while the shell is busy; the SSH window guarantees they
-// fit. A resized window is kept as a size and not as bytes: dragging a window
-// sends a report for every step, and only the last one matters, so a burst of
-// them becomes one line into the shell -- and only between whole pieces of
-// input, never in the middle of an arrow key's escape sequence.
-static uint8_t  tosh[CHAN_WINDOW];
-static uint32_t tosh_n;
-static uint32_t size_rows, size_cols;
-static bool     size_pending;
-
-// Ctrl-C bytes that ended a command rather than going to the shell. They were
-// sent inside the window like any byte, so the window has to be given them back
-// even though the shell never took them.
-static uint32_t intr_bytes;
-static bool     intr_echo;
-
-static void queue_input(const uint8_t *d, uint32_t n) {
-    for (uint32_t i = 0; i < n; i++) {
-        // Ctrl-C is the kernel's to decide, as it is on a console: a command in
-        // front is ended and the key is gone; nothing in front, or a program
-        // like Atto that took the key for itself, and it is passed on as input.
-        if (d[i] == 3 && ubiqos_interrupt(pair[0]) == 1) {
-            intr_bytes++;
-            intr_echo = true;
-            continue;
-        }
-        if (tosh_n >= sizeof tosh) break;                  // the window forbids it
-        tosh[tosh_n++] = d[i];
-    }
-}
-
-// How long a key takes to be answered: from the moment typed input is handed
-// to the shell to the moment the first byte of whatever it says back leaves.
-// Kept always -- it costs two numbers per key -- and printed at the end of a
-// session by `sshd -d`, because "it feels slow" is where a fix starts, not
-// where it is proved.
-static uint32_t lat_fed, lat_n, lat_sum, lat_max, st_out, st_iter;
-
-// Give the shell what it has room for, and never wait for it. Returns false if
-// the connection went while saying how much room there is again.
-static bool feed_shell(void) {
-    uint32_t given = 0;
-    while (tosh_n) {
-        const int32_t k = ubiqos_write_some(pair[0], tosh, tosh_n);
+// A resized window is kept as a size and not as bytes: dragging a window sends
+// a report for every step, and only the last one matters, so a burst of them
+// becomes one line into the shell -- and only between whole pieces of input,
+// never in the middle of an arrow key's escape sequence.
+static bool feed_shell(conn_t *c) {
+    bool given = false;
+    while (inq_have(c)) {
+        const int32_t k = ubiqos_write_some(c->pair, inq_ptr(c), inq_have(c));
         if (k <= 0) break;
-        memmove(tosh, tosh + k, tosh_n - (uint32_t)k);
-        tosh_n -= (uint32_t)k;
-        given += (uint32_t)k;
+        inq_take(c, (uint32_t)k);
+        given = true;
     }
-    if (!tosh_n && size_pending) {
+    if (!inq_have(c) && c->size_pending) {
         char rep_[32];
         const int k = snprintf(rep_, sizeof rep_, "\x1b[8;%lu;%lut",
-                               (unsigned long)size_rows, (unsigned long)size_cols);
+                               (unsigned long)c->size_rows, (unsigned long)c->size_cols);
         // All of it or none: half a report in the shell's input is worse than
         // a late one, and the next pass will try again.
-        if (k > 0 && ubiqos_writable(pair[0]) > 0
-            && ubiqos_write_some(pair[0], rep_, (uint32_t)k) == k)
-            size_pending = false;
+        if (k > 0 && ubiqos_writable(c->pair) > 0
+            && ubiqos_write_some(c->pair, rep_, (uint32_t)k) == k)
+            c->size_pending = false;
     }
-    // From the LATEST key, not the first one not yet answered: a key the
-    // shell says nothing to -- Ctrl-U, which it ignores -- otherwise had its
-    // clock run on until the next key was answered, and reported a 300 ms key
-    // that was really a 0.3 s pause in the typing.
-    if (given) lat_fed = ubiqos_ticks_now();
-    given += intr_bytes;
-    intr_bytes = 0;
-    if (!given) return true;
-
-    // The window reopens by exactly what the shell took.
-    uint8_t b[16];
-    wr_t w = { b, sizeof b, 0, false };
-    w_byte(&w, MSG_CHANNEL_WINDOW_ADJUST);
-    w_u32(&w, chan_id);
-    w_u32(&w, given);
-    return send_packet(b, w.n);
+    // How long a key takes to be answered, printed at the end of a session by
+    // `sshd -d`, because "it feels slow" is where a fix starts, not where it is
+    // proved. From the LATEST key, not the first one not yet answered: a key
+    // the shell says nothing to -- Ctrl-U, which it ignored -- otherwise had
+    // its clock run on until the next key was answered, and reported a 300 ms
+    // key that was really a 0.3 s pause in the typing.
+    if (given) c->lat_fed = ubiqos_ticks_now();
+    return given;
 }
 
-static bool send_channel_data(const uint8_t *p, uint32_t n) {
-    while (n) {
-        uint32_t take = n > CHAN_PACKET ? CHAN_PACKET : n;
-        while (chan_window < take) {      // it has not opened its window yet
-            uint32_t got;
-            if (!recv_packet(&got, 30000)) return false;
-            rd_t r = { payload, got, 1, false };
-            if (payload[0] == MSG_CHANNEL_WINDOW_ADJUST) {
-                r_u32(&r);
-                chan_window += r_u32(&r);
-            } else if (payload[0] == MSG_CHANNEL_DATA) {
-                // Typed while we were waiting for room to answer. Queued, not
-                // pushed: pushing into a busy shell is what used to stop sshd.
-                r_u32(&r);
-                uint32_t dl;
-                const uint8_t *d = r_str(&r, &dl);
-                if (!r.over && dl) queue_input(d, dl);
-            } else if (payload[0] == MSG_CHANNEL_CLOSE || payload[0] == MSG_DISCONNECT) {
-                return false;
-            }
+static void end_channel(conn_t *c, bool exited);
+
+static bool shell_step(conn_t *c) {
+    bool moved = false;
+    // Anything the shell has said goes out first, so that a prompt appears
+    // without waiting for the next keystroke. Bounded: a `cat` of something
+    // long is one client's, and the others have keys to be answered.
+    for (uint32_t i = 0; i < 16 && chan_room(c) >= 256 && ubiqos_readable(c->pair) > 0; i++) {
+        uint8_t out[512], wire[1024];
+        const uint32_t room = chan_room(c) / 2;
+        const int32_t got = ubiqos_read(c->pair, out, room < sizeof out ? room : sizeof out);
+        if (got <= 0) break;
+        if (c->lat_fed) {
+            const uint32_t ms = ubiqos_ticks_now() - c->lat_fed;
+            c->lat_sum += ms;
+            c->lat_n++;
+            if (ms > c->lat_max) c->lat_max = ms;
+            c->lat_fed = 0;
         }
-        uint8_t b[CHAN_PACKET + 32];
-        wr_t w = { b, sizeof b, 0, false };
-        w_byte(&w, MSG_CHANNEL_DATA);
-        w_u32(&w, chan_id);
-        w_strn(&w, p, take);
-        if (w.over || !send_packet(b, w.n)) return false;
-        chan_window -= take;
-        p += take;
-        n -= take;
+        c->st_out += (uint32_t)got;
+        const uint32_t k = crlf(out, (uint32_t)got, wire, sizeof wire);
+        if (!chan_send(c, wire, k)) { c->gone = true; return true; }
+        tx_flush(c);
+        moved = true;
     }
-    return true;
+    if (c->intr_echo && chan_room(c) >= 4) {
+        // What a terminal shows for the key, as the console does.
+        c->intr_echo = false;
+        chan_send(c, "^C\r\n", 4);
+    }
+    if (feed_shell(c)) moved = true;
+    // Whether the shell is still there costs a look through every process
+    // slot, so it is asked when there is nothing else to do, and not every time.
+    if (!moved && ++c->idle >= 20) {
+        c->idle = 0;
+        if (tx_free(c) >= 512 && !shell_alive(c)) { end_channel(c, true); moved = true; }
+    }
+    return moved;
 }
 
-static void channel_eof_and_close(void) {
+// --- OPENING AND CLOSING --------------------------------------------------------
+
+// What the channel was for is over. Its number is not used again, so whatever
+// the client says about it after this is about nothing and is passed over; the
+// connection stays, for another channel or for the client to close.
+static void end_channel(conn_t *c, bool exited) {
+    if (c->chan == CH_NONE) return;
+    if (c->chan == CH_SHELL) {
+        // Closing our end is how the shell is asked to leave: its input has no
+        // writer left, which reads as the end of the file.
+        // Everything the session started goes with it -- see ubiqos_hangup.
+        // Killing the shell alone left an Atto from a closed window running.
+        ubiqos_hangup(c->pair);
+        ubiqos_close(c->pair);
+        if (debugging) {
+            ubiqos_line_t l;
+            ubiqos_line_reset(&l);
+            ubiqos_line_str(&l, "sshd: ");
+            ubiqos_line_u32(&l, c->lat_n);
+            ubiqos_line_str(&l, " keys answered, average ");
+            ubiqos_line_u32(&l, c->lat_n ? c->lat_sum / c->lat_n : 0);
+            ubiqos_line_str(&l, " ms, worst ");
+            ubiqos_line_u32(&l, c->lat_max);
+            ubiqos_line_str(&l, " ms; ");
+            ubiqos_line_u32(&l, c->st_out);
+            ubiqos_line_str(&l, " bytes out\r\n");
+            ubiqos_line_flush(UBIQOS_STDOUT, &l);
+        }
+    }
+    sftp_end(c);
+    c->chan = CH_NONE;
+    if (c->gone) return;
+
     uint8_t b[64];
     wr_t w = { b, sizeof b, 0, false };
-    w_byte(&w, MSG_CHANNEL_REQUEST);
-    w_u32(&w, chan_id);
-    w_str(&w, "exit-status");
-    w_byte(&w, 0);
-    w_u32(&w, 0);
-    send_packet(b, w.n);
-
-    w.n = 0; w.over = false;
-    w_byte(&w, MSG_CHANNEL_EOF);
-    w_u32(&w, chan_id);
-    send_packet(b, w.n);
-
-    w.n = 0; w.over = false;
+    if (exited) {
+        w_byte(&w, MSG_CHANNEL_REQUEST);
+        w_u32(&w, c->chan_id);
+        w_str(&w, "exit-status");
+        w_byte(&w, 0);
+        w_u32(&w, 0);
+        send_packet(c, b, w.n);
+        w.n = 0;
+        w_byte(&w, MSG_CHANNEL_EOF);
+        w_u32(&w, c->chan_id);
+        send_packet(c, b, w.n);
+        w.n = 0;
+    }
     w_byte(&w, MSG_CHANNEL_CLOSE);
-    w_u32(&w, chan_id);
-    send_packet(b, w.n);
+    w_u32(&w, c->chan_id);
+    send_packet(c, b, w.n);
 }
 
-// Everything after the login: open a channel, start a shell, carry bytes.
-static void do_session(void) {
-    bool running = false;
-    uint32_t idle = 0;
-    for (;;) {
-        bool moved = false;
-        st_iter++;
+static void open_channel(conn_t *c, rd_t *r) {
+    uint32_t tl;
+    const uint8_t *type = r_str(r, &tl);
+    const uint32_t sender = r_u32(r), window = r_u32(r), packet = r_u32(r);
+    if (r->over) { disconnect(c, 2, "a channel request cut short"); return; }
+    uint8_t b[64];
+    wr_t w = { b, sizeof b, 0, false };
+    const bool session = r_is(type, tl, "session");
+    if (!session || c->chan != CH_NONE) {
+        w_byte(&w, MSG_CHANNEL_OPEN_FAILURE);
+        w_u32(&w, sender);
+        w_u32(&w, session ? 4 : 3);              // no room, or no such type
+        w_str(&w, session ? "one channel at a time" : "only a session");
+        w_str(&w, "");
+        send_packet(c, b, w.n);
+        return;
+    }
+    c->chan = CH_OPEN;
+    c->chan_ours++;
+    c->chan_id = sender;
+    c->chan_window = window;
+    c->chan_packet = packet;
+    c->chan_eof = false;
+    c->inq = c->u.shellq;
+    c->inq_cap = SHELL_QUEUE;
+    c->inq_at = c->inq_n = c->credit = 0;
+    c->size_pending = c->intr_echo = false;
+    c->lat_fed = c->lat_n = c->lat_sum = c->lat_max = c->st_out = 0;
+    w_byte(&w, MSG_CHANNEL_OPEN_CONFIRMATION);
+    w_u32(&w, sender);
+    w_u32(&w, c->chan_ours);
+    w_u32(&w, SHELL_QUEUE);
+    w_u32(&w, DATA_MAX);
+    send_packet(c, b, w.n);
+}
 
-        // Anything the shell has said goes out first, so that a prompt appears
-        // without waiting for the next keystroke.
-        if (running) {
-            uint8_t out[512], wire[1024];
-            while (ubiqos_readable(pair[0]) > 0) {
-                const int32_t got = ubiqos_read(pair[0], out, sizeof out);
-                if (got <= 0) break;
-                if (lat_fed) {
-                    const uint32_t ms = ubiqos_ticks_now() - lat_fed;
-                    lat_sum += ms;
-                    lat_n++;
-                    if (ms > lat_max) lat_max = ms;
-                    lat_fed = 0;
-                }
-                st_out += (uint32_t)got;
-                const uint32_t k = crlf(out, (uint32_t)got, wire, sizeof wire);
-                if (!send_channel_data(wire, k)) return;
-                moved = true;
-            }
-            if (intr_echo) {
-                // What a terminal shows for the key, as the console does.
-                intr_echo = false;
-                if (!send_channel_data((const uint8_t *)"^C\r\n", 4)) return;
-            }
-            // Whether the shell is still there costs a look through every
-            // process slot, so it is asked when the loop is idle rather than
-            // on every pass -- which is now hundreds of times a second.
-            if (!moved && ++idle >= 20) {
-                idle = 0;
-                if (!shell_alive()) { channel_eof_and_close(); return; }
-            }
-            if (!feed_shell()) return;        // typed input, as the shell has room
+static void channel_request(conn_t *c, rd_t *r) {
+    uint32_t tl;
+    const uint8_t *type = r_str(r, &tl);
+    const uint8_t want_reply = r_byte(r);
+    bool ok = false;
+    if (r_is(type, tl, "pty-req")) ok = true;
+    else if (r_is(type, tl, "window-change")) {
+        // The window at the other end was resized. There is no signal to send
+        // and no terminal driver to tell, so it goes to the shell's side IN
+        // BAND, as exactly what a terminal says when it is asked its size:
+        // ESC [ 8 ; rows ; cols t. The shell takes its width from it, curses
+        // turns it into KEY_RESIZE and Atto redraws, and the prompts that keep
+        // secrets skip it like any other escape sequence -- see ubiqos_esc_skip.
+        const uint32_t cols = r_u32(r);
+        const uint32_t rows = r_u32(r);
+        if (c->chan == CH_SHELL && !r->over && cols >= 20 && rows >= 4
+            && cols <= 1000 && rows <= 1000) {
+            c->size_rows = rows;
+            c->size_cols = cols;
+            c->size_pending = true;
         }
+        ok = true;                               // and no reply: it never wants one
+    }
+    else if (c->chan != CH_OPEN) ok = false;     // it is something already
+    else if (r_is(type, tl, "shell")) {
+        ok = start_shell(c);
+        if (ok) c->chan = CH_SHELL;
+        say(ok ? "sshd: a shell for the session\r\n" : "sshd: the shell would not start\r\n");
+    }
+    else if (r_is(type, tl, "subsystem")) {
+        uint32_t nl;
+        const uint8_t *name = r_str(r, &nl);
+        ok = r_is(name, nl, "sftp") && sftp_start(c);
+        if (ok) { c->chan = CH_SFTP; say("sshd: sftp for the session\r\n"); }
+    }
+    if (!want_reply) return;
+    uint8_t b[16];
+    wr_t w = { b, sizeof b, 0, false };
+    w_byte(&w, ok ? MSG_CHANNEL_SUCCESS : MSG_CHANNEL_FAILURE);
+    w_u32(&w, c->chan_id);
+    send_packet(c, b, w.n);
+}
 
-        // And then whatever has arrived, if anything has -- WITHOUT WAITING
-        // while a shell is running. It used to wait up to twenty milliseconds
-        // here for the client, and that wait sat between every key and its
-        // answer, and between every 128 bytes of output and the next: the
-        // shell fills its pipe, blocks, and was only drained again once sshd
-        // had finished waiting for somebody else. The loop now looks and
-        // moves on, and sleeps only when nothing at all happened. Measured
-        // from the client, sixty keys each: the echo took 51 ms at the median
-        // before and 19 ms after.
-        uint32_t n;
-        if (!recv_packet(&n, running ? 0 : 60000)) {
-            if (peer_gone || !running) return;
-            if (!moved) ubiqos_sleep(2);
-            continue;
-        }
-        const uint8_t msg = payload[0];
-        rd_t r = { payload, n, 1, false };
+// Everything after the login.
+static void on_session(conn_t *c, const uint8_t *p, uint32_t n) {
+    rd_t r = { p, n, 1, false };
+    switch (p[0]) {
+    case MSG_CHANNEL_OPEN:
+        open_channel(c, &r);
+        return;
+    case MSG_GLOBAL_REQUEST: {
+        // Port forwarding, which we do not do, and OpenSSH's keepalive, which
+        // only wants an answer and does not mind which.
+        uint32_t tl;
+        r_str(&r, &tl);
+        const uint8_t no = MSG_REQUEST_FAILURE;
+        if (r_byte(&r)) send_packet(c, &no, 1);
+        return;
+    }
+    case MSG_KEXINIT:
+        // New keys in the middle of a session. OpenSSH asks after 64 GB, so it
+        // is a client told to by its settings (RekeyLimit); waiting for an
+        // answer that never comes would look like a hang.
+        say("sshd: the client wants new keys, which this does not do\r\n");
+        disconnect(c, 3, "no rekeying here; set RekeyLimit to none");
+        return;
+    case MSG_CHANNEL_WINDOW_ADJUST: case MSG_CHANNEL_DATA: case MSG_CHANNEL_EOF:
+    case MSG_CHANNEL_CLOSE: case MSG_CHANNEL_REQUEST:
+        break;
+    default:
+        return;
+    }
 
-        switch (msg) {
-        case MSG_CHANNEL_OPEN: {
-            uint32_t tl;
-            const uint8_t *type = r_str(&r, &tl);
-            const uint32_t sender = r_u32(&r);
-            chan_window = r_u32(&r);
-            r_u32(&r);                        // their maximum packet
-            uint8_t b[64];
-            wr_t w = { b, sizeof b, 0, false };
-            if (!r_is(type, tl, "session")) {
-                w_byte(&w, MSG_CHANNEL_OPEN_FAILURE);
-                w_u32(&w, sender);
-                w_u32(&w, 3);                 // unknown channel type
-                w_str(&w, "only a session");
-                w_str(&w, "");
-                send_packet(b, w.n);
-                break;
-            }
-            chan_id = sender;
-            our_window = CHAN_WINDOW;
-            w_byte(&w, MSG_CHANNEL_OPEN_CONFIRMATION);
-            w_u32(&w, sender);
-            w_u32(&w, 0);                     // our number for it
-            w_u32(&w, our_window);
-            w_u32(&w, CHAN_PACKET);
-            if (!send_packet(b, w.n)) return;
-            break;
-        }
-        case MSG_CHANNEL_REQUEST: {
-            r_u32(&r);                        // our channel number
-            uint32_t tl;
-            const uint8_t *type = r_str(&r, &tl);
-            const uint8_t want_reply = r_byte(&r);
-            bool ok = false;
-            if (r_is(type, tl, "pty-req")) ok = true;
-            else if (r_is(type, tl, "window-change")) {
-                // The window at the other end was resized. There is no signal
-                // to send and no terminal driver to tell, so it goes to the
-                // shell's side IN BAND, as exactly what a terminal says when it
-                // is asked its size: ESC [ 8 ; rows ; cols t. The shell takes
-                // its width from it, curses turns it into KEY_RESIZE and Atto
-                // redraws, and the prompts that keep secrets skip it like any
-                // other escape sequence -- see ubiqos_esc_skip.
-                const uint32_t cols = r_u32(&r);
-                const uint32_t rows = r_u32(&r);
-                if (running && !r.over && cols >= 20 && rows >= 4
-                    && cols <= 1000 && rows <= 1000) {
-                    // Remembered, not written: the next pass of the loop tells
-                    // the shell, once, whatever the size is by then.
-                    size_rows = rows;
-                    size_cols = cols;
-                    size_pending = true;
-                }
-                ok = true;                    // and no reply: it never wants one
-            }
-            else if (r_is(type, tl, "shell")) {
-                ok = start_shell();
-                running = ok;
-                if (ok) say("sshd: a shell for the session\r\n");
-            }
-            if (want_reply) {
-                uint8_t b[16];
-                wr_t w = { b, sizeof b, 0, false };
-                w_byte(&w, ok ? MSG_CHANNEL_SUCCESS : MSG_CHANNEL_FAILURE);
-                w_u32(&w, chan_id);
-                if (!send_packet(b, w.n)) return;
-            }
-            break;
-        }
-        case MSG_CHANNEL_DATA: {
-            r_u32(&r);
-            uint32_t dl;
-            const uint8_t *d = r_str(&r, &dl);
-            if (r.over) break;
-            if (running && dl) {
-                queue_input(d, dl);
-                if (!feed_shell()) return;   // now, not on the next pass
-            }
-            break;
-        }
-        case MSG_CHANNEL_WINDOW_ADJUST:
-            r_u32(&r);
-            chan_window += r_u32(&r);
-            break;
-        case MSG_CHANNEL_EOF:
-        case MSG_CHANNEL_CLOSE:
-            return;
-        case MSG_DISCONNECT:
-            return;
-        case MSG_GLOBAL_REQUEST: {
-            uint32_t tl;
-            r_str(&r, &tl);
-            if (r_byte(&r)) {                 // it wants an answer, and gets no
-                const uint8_t no = MSG_UNIMPLEMENTED;
-                uint8_t b[8];
-                wr_t w = { b, sizeof b, 0, false };
-                w_byte(&w, no);
-                w_u32(&w, seq_in - 1);
-                send_packet(b, w.n);
-            }
-            break;
-        }
-        default:
-            break;
-        }
+    // About a channel: ours, or one that is over.
+    if (r_u32(&r) != c->chan_ours || c->chan == CH_NONE || r.over) return;
+    switch (p[0]) {
+    case MSG_CHANNEL_REQUEST:
+        channel_request(c, &r);
+        return;
+    case MSG_CHANNEL_WINDOW_ADJUST: {
+        const uint32_t more = r_u32(&r);
+        c->chan_window = more > 0xffffffffu - c->chan_window ? 0xffffffffu : c->chan_window + more;
+        return;
+    }
+    case MSG_CHANNEL_DATA: {
+        uint32_t dl;
+        const uint8_t *d = r_str(&r, &dl);
+        if (r.over || !dl) return;
+        queue_input(c, d, dl);
+        if (c->chan == CH_SHELL && !c->gone) feed_shell(c);   // now, not on the next pass
+        return;
+    }
+    case MSG_CHANNEL_EOF:
+        // For a shell the end of its input is the end of it. For files there
+        // may be a good deal still to answer.
+        if (c->chan == CH_SFTP) c->chan_eof = true;
+        else end_channel(c, true);
+        return;
+    case MSG_CHANNEL_CLOSE:
+        end_channel(c, false);
+        return;
+    default:
+        return;
     }
 }
 
 // --- ONE CONNECTION, FROM HELLO TO GOODBYE ----------------------------------
 
-static void serve(void) {
-    seq_in = seq_out = 0;
-    encrypted = false;
-    have_session_id = false;
-    shell_pid = -1;
-    tosh_n = 0;
-    size_pending = false;
-    intr_bytes = 0;
-    intr_echo = false;
-    // Per connection, every one of them. This one was not, and a client that
-    // had hung up took the NEXT session with it: the shell started, its banner
-    // went out, and the first idle poll read a flag left over from somebody
-    // else and closed a session nobody had left.
-    peer_gone = false;
-    head_n = 0;
-
-    // The version line. Both sides send theirs without waiting for the other's.
-    char hello[64];
-    const int hn = snprintf(hello, sizeof hello, "%s\r\n", VERSION);
-    if (!write_all((const uint8_t *)hello, (uint32_t)hn)) return;
-
-    char theirs[256];
-    uint32_t tn = 0;
-    for (;;) {
-        uint8_t c;
-        if (!read_exact(&c, 1, 10000)) return;
-        if (c == '\n') break;
-        if (c != '\r' && tn < sizeof theirs - 1) theirs[tn++] = (char)c;
+static void on_packet(conn_t *c, const uint8_t *p, uint32_t n) {
+    if (p[0] == MSG_DISCONNECT) {
+        // Before there are keys it is a complaint, and worth reading.
+        if (c->state < ST_AUTH) {
+            rd_t r = { p, n, 1, false };
+            r_u32(&r);
+            uint32_t wl;
+            const uint8_t *why = r_str(&r, &wl);
+            char txt[160];
+            uint32_t k = 0;
+            while (k < wl && k < sizeof txt - 1) { txt[k] = (char)why[k]; k++; }
+            txt[k] = 0;
+            say("sshd: the client said: ");
+            say(txt);
+            say("\r\n");
+        }
+        c->gone = true;
+        return;
     }
-    theirs[tn] = 0;
-    if (strncmp(theirs, "SSH-2.0", 7) != 0) { say("sshd: not SSH-2.0\r\n"); return; }
+    if (p[0] == MSG_IGNORE || p[0] == MSG_DEBUG || p[0] == MSG_UNIMPLEMENTED) return;
+
+    switch (c->state) {
+    case ST_KEXINIT: on_kexinit(c, p, n); return;
+    case ST_ECDH:    on_ecdh(c, p, n); return;
+    case ST_NEWKEYS:
+        if (p[0] != MSG_NEWKEYS) {
+            say_num("sshd: expected NEWKEYS, got message", (int32_t)p[0]);
+            c->gone = true;
+            return;
+        }
+        c->enc_in = true;
+        say(c->kex_alg == KEX_MLKEM ? "sshd: keys agreed, mlkem768x25519-sha256\r\n"
+                                    : "sshd: keys agreed, curve25519-sha256\r\n");
+        enter(c, ST_AUTH);
+        return;
+    case ST_AUTH:    on_auth(c, p, n); return;
+    default:         on_session(c, p, n); return;
+    }
+}
+
+// The client's version line, when all of it is here.
+static bool take_version(conn_t *c) {
+    const uint32_t have = c->rx_n - c->rx_at;
+    const uint8_t *p = c->rx + c->rx_at;
+    uint32_t n = 0;
+    while (n < have && p[n] != '\n') n++;
+    if (n == have) {
+        if (have >= sizeof c->u.kex.version) c->gone = true;
+        return false;
+    }
+    c->rx_at += n + 1;
+    if (n && p[n - 1] == '\r') n--;
+    if (n < 7 || n >= sizeof c->u.kex.version || memcmp(p, "SSH-2.0", 7) != 0) {
+        say("sshd: not SSH-2.0\r\n");
+        c->gone = true;
+        return false;
+    }
+    memcpy(c->u.kex.version, p, n);
+    c->u.kex.version_n = n;
 
     // KEXINIT both ways. Ours has to be kept: the exchange hash covers both.
-    static uint8_t ours[512], client_kexinit[2048];
-    wr_t w = { ours, sizeof ours, 0, false };
+    wr_t w = { c->u.kex.ours, sizeof c->u.kex.ours, 0, false };
     kexinit_payload(&w);
-    if (w.over || !send_packet(ours, w.n)) return;
+    c->u.kex.ours_n = w.n;
+    if (w.over) { c->gone = true; return false; }
+    send_packet(c, c->u.kex.ours, w.n);
+    enter(c, ST_KEXINIT);
+    return true;
+}
 
-    uint32_t n;
-    if (!recv_packet(&n, 10000) || payload[0] != MSG_KEXINIT) {
-        say("sshd: no KEXINIT from the client\r\n");
+// Everything that can be done for one client now. True if anything was.
+static bool step(conn_t *c) {
+    bool moved = tx_flush(c);
+    const uint32_t now = ubiqos_ticks_now();
+
+    if (c->refuse && (int32_t)(now - c->refuse_at) >= 0) {
+        c->refuse = false;
+        if (++c->tries >= 6) { disconnect(c, 14, "too many passwords"); return true; }
+        refuse_auth(c);
+        c->since = now;
+        moved = true;
+    }
+
+    // What has arrived. A packet is only opened while there is room for the
+    // longest answer to one, and while no wrong password is being paid for.
+    for (uint32_t i = 0; i < 8 && !c->gone && !c->refuse && tx_free(c) >= TX_ANSWER; i++) {
+        if (c->state == ST_VERSION) {
+            if (take_version(c)) { moved = true; continue; }
+        } else {
+            uint32_t n;
+            const uint8_t *p = open_packet(c, &n);
+            if (p) { on_packet(c, p, n); moved = true; continue; }
+        }
+        if (c->gone || !rx_fill(c)) break;
+        moved = true;
+    }
+
+    if (!c->gone && c->chan == CH_SHELL) moved |= shell_step(c);
+    if (!c->gone && c->chan == CH_SFTP) {
+        if (sftp_step(c)) moved = true;
+        else if (c->chan_eof && sftp_idle(c)) { end_channel(c, true); moved = true; }
+    }
+    if (!c->gone) give_credit(c);
+    if (!c->gone) moved |= tx_flush(c);
+
+    if (!c->gone && c->state < ST_SESSION
+        && ubiqos_ticks_now() - c->since > (c->state == ST_AUTH ? 60000u : 10000u)) {
+        say(c->state == ST_NEWKEYS
+                ? "sshd: nothing came back where NEWKEYS should have been --\r\n"
+                  "      the client did not like the key exchange\r\n"
+                : "sshd: the client went quiet before it was let in\r\n");
+        c->gone = true;
+    }
+    return moved;
+}
+
+// --- EVERYBODY ----------------------------------------------------------------
+
+// Each client costs what a conn_t is, about 14 kB, taken when it arrives and
+// given back when it goes -- so a board with no PSRAM that has room for one
+// serves one. Four is what the pipes allow: a shell takes two of the kernel's
+// eight, and somebody will want to type `a | b`.
+#define CLIENTS 4
+static conn_t *clients[CLIENTS];
+
+static bool welcome(int32_t sock) {
+    for (uint32_t i = 0; i < CLIENTS; i++) {
+        if (clients[i]) continue;
+        conn_t *c = ubiqos_alloc_bulk(sizeof *c);
+        if (!c) return false;
+        memset(c, 0, sizeof *c);
+        c->sock = sock;
+        c->rx_at = c->rx_n = RX_HEAD;
+        c->heard = ubiqos_ticks_now();
+        mbedtls_gcm_init(&c->gcm_in);
+        mbedtls_gcm_init(&c->gcm_out);
+        enter(c, ST_VERSION);
+        // The version line. Both sides send theirs without waiting for the other's.
+        memcpy(tx_take(c, sizeof VERSION + 1), VERSION, sizeof VERSION - 1);
+        memcpy(c->tx + sizeof VERSION - 1, "\r\n", 2);
+        clients[i] = c;
+        say("sshd: a client\r\n");
+        return true;
+    }
+    return false;
+}
+
+static void farewell(uint32_t i) {
+    conn_t *c = clients[i];
+    end_channel(c, false);
+    ubiqos_sock_close(c->sock);
+    mbedtls_gcm_free(&c->gcm_in);
+    mbedtls_gcm_free(&c->gcm_out);
+    memset(c, 0, sizeof *c);                     // keys were in it
+    ubiqos_free(c);
+    clients[i] = NULL;
+    say("sshd: gone\r\n");
+}
+
+// Somebody at the door and no room. A Mac that was closed, or carried out of
+// range, never says goodbye, and its connection looks like one where nobody is
+// typing -- so those that have been quiet are asked whether they are there, and
+// after five seconds the one quietest longest that did not answer makes way.
+// Only then: a session nobody else needs the place of may sleep all night.
+static int32_t waiting = -1;
+static uint32_t waiting_since;
+
+static void at_the_door(int32_t sock) {
+    if (welcome(sock)) return;
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < CLIENTS; i++) {
+        conn_t *c = clients[i];
+        if (!c) continue;
+        n++;
+        if (c->state != ST_SESSION || tx_free(c) < 128) continue;
+        uint8_t b[64];
+        wr_t w = { b, sizeof b, 0, false };
+        w_byte(&w, MSG_GLOBAL_REQUEST);
+        w_str(&w, "keepalive@openssh.com");
+        w_byte(&w, 1);
+        send_packet(c, b, w.n);
+    }
+    if (!n) {
+        say("sshd: no memory for a client\r\n");
+        ubiqos_sock_close(sock);
         return;
     }
-    if (n > sizeof client_kexinit) return;
-    memcpy(client_kexinit, payload, n);
-    if (!client_agrees(client_kexinit, n)) { disconnect(3, "no algorithm in common"); return; }
+    waiting = sock;
+    waiting_since = ubiqos_ticks_now();
+}
 
-    if (!do_kex(theirs, client_kexinit, n, ours, w.n)) {
-        say("sshd: the key exchange failed\r\n");
-        return;
+static void mind_the_door(void) {
+    if (welcome(waiting)) { waiting = -1; return; }
+    if (ubiqos_ticks_now() - waiting_since < 5000) return;
+    uint32_t oldest = CLIENTS;
+    for (uint32_t i = 0; i < CLIENTS; i++) {
+        if (!clients[i] || (int32_t)(clients[i]->heard - waiting_since) >= 0) continue;
+        if (oldest == CLIENTS || (int32_t)(clients[i]->heard - clients[oldest]->heard) < 0) oldest = i;
     }
-    say(kex_alg == KEX_MLKEM ? "sshd: keys agreed, mlkem768x25519-sha256\r\n"
-                             : "sshd: keys agreed, curve25519-sha256\r\n");
+    if (oldest < CLIENTS) {
+        say("sshd: one that no longer answers makes way\r\n");
+        clients[oldest]->gone = true;
+        farewell(oldest);
+        if (welcome(waiting)) { waiting = -1; return; }
+    }
+    say("sshd: no room for another client\r\n");
+    ubiqos_sock_close(waiting);
+    waiting = -1;
+}
 
-    if (!do_userauth()) return;
-    lat_fed = lat_n = lat_sum = lat_max = st_out = st_iter = 0;
-    do_session();
-    if (debugging) {
-        ubiqos_line_t l;
-        ubiqos_line_reset(&l);
-        ubiqos_line_str(&l, "sshd: ");
-        ubiqos_line_u32(&l, lat_n);
-        ubiqos_line_str(&l, " keys answered, average ");
-        ubiqos_line_u32(&l, lat_n ? lat_sum / lat_n : 0);
-        ubiqos_line_str(&l, " ms, worst ");
-        ubiqos_line_u32(&l, lat_max);
-        ubiqos_line_str(&l, " ms; ");
-        ubiqos_line_u32(&l, st_out);
-        ubiqos_line_str(&l, " bytes out in ");
-        ubiqos_line_u32(&l, st_iter);
-        ubiqos_line_str(&l, " passes\r\n");
-        ubiqos_line_flush(UBIQOS_STDOUT, &l);
-    }
-
-    if (shell_pid >= 0) {
-        // Closing our end is how the shell is asked to leave: its input has no
-        // writer left, which reads as the end of the file.
-        // Everything the session started goes with it -- see ubiqos_hangup.
-        // Killing the shell alone left an Atto from a closed window running.
-        ubiqos_hangup(pair[0]);
-        ubiqos_close(pair[0]);
-    }
-    if (encrypted) {
-        mbedtls_gcm_free(&gcm_in);
-        mbedtls_gcm_free(&gcm_out);
+static void serve(int32_t server) {
+    uint32_t asked = 0, last = ubiqos_ticks_now();
+    for (;;) {
+        bool moved = false;
+        uint32_t n = 0;
+        for (uint32_t i = 0; i < CLIENTS; i++) {
+            if (!clients[i]) continue;
+            n++;
+            if (step(clients[i])) moved = true;
+            if (clients[i]->gone) farewell(i);
+        }
+        const uint32_t now = ubiqos_ticks_now();
+        if (waiting >= 0) mind_the_door();
+        else if (!n || now - asked >= 50) {
+            asked = now;
+            const int32_t sock = ubiqos_sock_accept(server);
+            if (sock >= 0) { at_the_door(sock); moved = true; }
+        }
+        if (moved) { last = now; continue; }
+        // The wait is what an answer may be late by, and what looking costs the
+        // rest of the board: short while somebody is typing, or a program on
+        // the far side sends one small question after another, and longer once
+        // nothing has happened for a while.
+        ubiqos_sleep(!n ? 100 : now - last < 2000 ? 2 : 10);
     }
 }
 
 int main(int argc, char **argv) {
     if (ubiqos_help(argc, argv,
             "usage: sshd [port]\n\n"
-            "A shell over SSH: curve25519-sha256, an ecdsa-sha2-nistp256 host\n"
-            "key, aes256-gcm, and a password checked against the key store.\n\n"
+            "A shell over SSH, and the files: ssh, sftp, scp and sshfs, up to\n"
+            "four clients at a time. curve25519-sha256, an ecdsa-sha2-nistp256\n"
+            "host key, aes256-gcm, and a password checked against the key store.\n\n"
             "The store must be unlocked: the host key is kept there, and so is\n"
             "the password, under 'ssh.password' -- set it with 'key set\n"
             "ssh.password' before the first connection. The host key is made on\n"
@@ -1604,13 +1723,5 @@ int main(int argc, char **argv) {
 
     say_num("sshd: listening on port", (int32_t)port);
 
-    for (;;) {
-        const int32_t c = ubiqos_sock_accept(server);
-        if (c < 0) { ubiqos_sleep(100); continue; }
-        sock = c;
-        say("sshd: a client\r\n");
-        serve();
-        ubiqos_sock_close(sock);
-        say("sshd: gone\r\n");
-    }
+    serve(server);
 }
