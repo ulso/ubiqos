@@ -62,10 +62,23 @@ static uint8_t fatbuf[512] __attribute__((aligned(4)));
 // Which FAT sector fatbuf holds, if any. fat_get read a sector from the card for
 // every entry, and entries come 128 to a sector, so following a chain or
 // looking for a free cluster read the same sector again and again: a 385 kB
-// file took four minutes to write, and the next file longer than that. Every
-// write to the FAT goes through fat_put, which writes fatbuf itself, so the
-// copy stays true. A mount forgets it -- the host may have written the card.
+// file took four minutes to write, and the next file longer than that. A mount
+// forgets it -- the host may have written the card.
 static uint32_t fatbuf_lba = UINT32_MAX;
+
+// And whether it says something the card does not yet. A cluster given to a file
+// is two entries, the new one's and the one that leads to it, and each was
+// written to both copies of the FAT at once: four sectors, nearly always the
+// same two. The Fruit Jam's card takes 100 ms for each, so with its 4 kB
+// clusters a file was written at 9 kB/s, whatever wrote it, and removing one of
+// a megabyte meant five hundred such writes. Now an entry changes fatbuf, and
+// the card is told when another sector is wanted or the operation ends.
+//
+// WHAT MAKES THAT SAFE is that fat_flush is called before any directory entry is
+// written that counts on it. The order on the card is as it was: data, then the
+// FAT, then the name or the length. The power going in between leaves clusters
+// that belong to nobody, and never a file that claims what it has not got.
+static bool fat_dirty, fat_failed;
 
 // Where the search for a free cluster starts: just after the last one found.
 // It used to start at cluster 2 every time, which made giving a file its
@@ -81,6 +94,7 @@ void ubiqos_fat_forget_read_cache(void);   // defined with the cache, below
 
 bool ubiqos_fat_mount(void) {
     fatbuf_lba = UINT32_MAX;
+    fat_dirty = fat_failed = false;
     alloc_hint = 2;
     ubiqos_fat_forget_read_cache();
     mounted = false;
@@ -152,12 +166,11 @@ static uint32_t cluster_to_lba(uint32_t cluster) {
     return data_start_lba + (cluster - 2) * sectors_per_cluster;
 }
 
-// The next cluster in the chain, or >= 0x0ffffff8 when the file ends.
-static uint32_t fat_next_cluster(uint32_t cluster) {
-    uint32_t offset = cluster * 4;
-    if (!K->sd_read_block(fat_start_lba + offset / 512, sector)) return 0x0fffffff;
-    return rd32(&sector[offset % 512]) & 0x0fffffff;
-}
+// The next cluster in the chain, or >= 0x0ffffff8 when the file ends. Through
+// fatbuf like everything else that asks the FAT: it may know better than the
+// card, and following a file no longer reads the same sector for every cluster.
+static uint32_t fat_get(uint32_t cluster);
+static uint32_t fat_next_cluster(uint32_t cluster) { return fat_get(cluster); }
 
 // Compare a directory name, which is stored as eleven characters with no dot,
 // right-padded with spaces: "SH      MOD".
@@ -631,39 +644,54 @@ static void wr32(uint8_t *p, uint32_t v) {
     p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
 }
 
-static uint32_t fat_get(uint32_t cluster) {
-    uint32_t offset = cluster * 4;
-    const uint32_t lba = fat_start_lba + offset / 512;
-    if (lba != fatbuf_lba) {
-        if (!K->sd_read_block(lba, fatbuf)) { fatbuf_lba = UINT32_MAX; return 0x0fffffff; }
-        fatbuf_lba = lba;
-    }
-    return rd32(&fatbuf[offset % 512]) & 0x0fffffff;
-}
-
-// Write one FAT entry, in every copy of the FAT. Updating only the first leaves
-// the volume inconsistent, and whether that matters depends on which copy the
-// next reader trusts -- so it is not a corner to cut.
-static bool fat_put(uint32_t cluster, uint32_t value) {
-    uint32_t offset = cluster * 4;
-    uint32_t lba = fat_start_lba + offset / 512;
-    if (lba != fatbuf_lba) {
-        if (!K->sd_read_block(lba, fatbuf)) { fatbuf_lba = UINT32_MAX; return false; }
-        fatbuf_lba = lba;
-    }
-
-    // The top four bits are reserved and must be preserved, not overwritten.
-    uint32_t old = rd32(&fatbuf[offset % 512]);
-    wr32(&fatbuf[offset % 512], (old & 0xf0000000u) | (value & 0x0fffffffu));
-
-    // A failed write leaves fatbuf saying something the card may not, so it is
-    // no longer taken as the card's copy.
+// What fatbuf has that the card has not, in every copy of the FAT. Updating only
+// the first leaves the volume inconsistent, and whether that matters depends on
+// which copy the next reader trusts -- so it is not a corner to cut.
+static bool fat_flush(void) {
+    if (!fat_dirty) return true;
+    fat_dirty = false;
     for (uint32_t f = 0; f < num_fats; f++) {
-        if (!K->sd_write_block(lba + f * sectors_per_fat, fatbuf)) {
+        if (!K->sd_write_block(fatbuf_lba + f * sectors_per_fat, fatbuf)) {
+            // It says something the card may not, so it is no longer taken as
+            // the card's copy; and the operation this belongs to has failed,
+            // whoever notices.
             fatbuf_lba = UINT32_MAX;
+            fat_failed = true;
             return false;
         }
     }
+    return true;
+}
+
+static bool fat_load(uint32_t lba) {
+    if (lba == fatbuf_lba) return true;
+    if (!fat_flush()) return false;
+    if (!K->sd_read_block(lba, fatbuf)) { fatbuf_lba = UINT32_MAX; return false; }
+    fatbuf_lba = lba;
+    return true;
+}
+
+// Every operation that changes the FAT ends here.
+static bool fat_done(bool ok) {
+    const bool flushed = fat_flush() && !fat_failed;
+    fat_failed = false;
+    return ok && flushed;
+}
+
+static uint32_t fat_get(uint32_t cluster) {
+    const uint32_t offset = cluster * 4;
+    if (!fat_load(fat_start_lba + offset / 512)) return 0x0fffffff;
+    return rd32(&fatbuf[offset % 512]) & 0x0fffffff;
+}
+
+// One entry, in fatbuf; see fat_dirty.
+static bool fat_put(uint32_t cluster, uint32_t value) {
+    const uint32_t offset = cluster * 4;
+    if (!fat_load(fat_start_lba + offset / 512)) return false;
+    // The top four bits are reserved and must be preserved, not overwritten.
+    const uint32_t old = rd32(&fatbuf[offset % 512]);
+    wr32(&fatbuf[offset % 512], (old & 0xf0000000u) | (value & 0x0fffffffu));
+    fat_dirty = true;
     return true;
 }
 
@@ -987,7 +1015,7 @@ static bool dir_create(uint32_t dir_cluster, const char *name_83, const char *le
     return true;
 }
 
-bool ubiqos_fat_remove(const char *path) {
+static bool remove_file(const char *path) {
     ubiqos_fat_forget_read_cache();
     if (!mounted) return false;
 
@@ -1010,6 +1038,8 @@ bool ubiqos_fat_remove(const char *path) {
     return true;
 }
 
+bool ubiqos_fat_remove(const char *path) { return fat_done(remove_file(path)); }
+
 // Give a file another name, which on FAT is an edit of two directory entries
 // and touches no data at all: the name lives in the entry and the contents live
 // in a cluster chain the entry points at. Copying and deleting would move every
@@ -1025,7 +1055,7 @@ bool ubiqos_fat_remove(const char *path) {
 // gone -- so this order risks a duplicate and the other risks the data. See the
 // same argument the other way round in ubiqos_fat_remove, where erasing first
 // is right because there is no second name to be had.
-bool ubiqos_fat_rename(const char *from, const char *to) {
+static bool rename_entry(const char *from, const char *to) {
     ubiqos_fat_forget_read_cache();
     if (!mounted) return false;
 
@@ -1068,7 +1098,7 @@ bool ubiqos_fat_rename(const char *from, const char *to) {
     wr16(&sector[dst_off + 20], (uint16_t)(cluster >> 16));
     wr16(&sector[dst_off + 26], (uint16_t)(cluster & 0xffffu));
     wr32(&sector[dst_off + 28], size);
-    if (!K->sd_write_block(dst_lba, sector)) return false;
+    if (!fat_flush() || !K->sd_write_block(dst_lba, sector)) return false;
 
     // And only now does the old name go. dir_find is repeated because the
     // sector buffer has been used since, and the run it found is what tells
@@ -1077,11 +1107,13 @@ bool ubiqos_fat_rename(const char *from, const char *to) {
     return dir_erase_run(src_dir, first, last);
 }
 
+bool ubiqos_fat_rename(const char *from, const char *to) { return fat_done(rename_entry(from, to)); }
+
 // Write a slice of a file, creating it and extending it as needed. The mirror of
 // ubiqos_fat_read_at, and for the same reason: a process has 4 kB for data and
 // stack, so a utility streams rather than holding a file in memory.
-int32_t ubiqos_fat_write_at(const char *path, uint32_t offset,
-                            const uint8_t *buf, uint32_t len) {
+static int32_t write_file(const char *path, uint32_t offset,
+                          const uint8_t *buf, uint32_t len) {
     ubiqos_fat_forget_read_cache();
     if (!mounted) return -1;
 
@@ -1097,7 +1129,7 @@ int32_t ubiqos_fat_write_at(const char *path, uint32_t offset,
         if (!dir_create(dir, name_83, leaf, &lba, &off)) return -1;
         first_cluster = 0;
         size = 0;
-        if (!K->sd_write_block(lba, sector)) return -1;
+        if (!fat_flush() || !K->sd_write_block(lba, sector)) return -1;
     }
 
     // Writing nothing is how an empty file is made: the entry above, no
@@ -1153,7 +1185,8 @@ int32_t ubiqos_fat_write_at(const char *path, uint32_t offset,
     }
 
     // The directory entry is written last, so a file only ever claims bytes that
-    // are already on the card.
+    // are already on the card -- and clusters that are already its own.
+    if (!fat_flush()) return -1;
     if (!K->sd_read_block(lba, sector)) return -1;
     wr16(&sector[off + 20], (uint16_t)(first_cluster >> 16));
     wr16(&sector[off + 26], (uint16_t)(first_cluster & 0xffff));
@@ -1164,6 +1197,10 @@ int32_t ubiqos_fat_write_at(const char *path, uint32_t offset,
     return (int32_t)len;
 }
 
+int32_t ubiqos_fat_write_at(const char *path, uint32_t offset, const uint8_t *buf, uint32_t len) {
+    const int32_t n = write_file(path, offset, buf, len);
+    return fat_done(n >= 0) ? n : -1;
+}
 
 // Make a directory. A new cluster is zeroed, given its own "." and "..", and
 // only then named in the parent -- so a half-made directory is never reachable.
@@ -1171,7 +1208,7 @@ int32_t ubiqos_fat_write_at(const char *path, uint32_t offset,
 // The ".." of a directory whose parent is the root holds zero, not the root's
 // cluster number. FAT has said so since the beginning, and resolve_dir turns it
 // back into root_cluster on the way up.
-bool ubiqos_fat_mkdir(const char *path) {
+static bool make_dir(const char *path) {
     ubiqos_fat_forget_read_cache();
     if (!mounted) return false;
 
@@ -1206,8 +1243,10 @@ bool ubiqos_fat_mkdir(const char *path) {
     sector[off + 11] = 0x10;
     wr16(&sector[off + 20], (uint16_t)(fresh >> 16));
     wr16(&sector[off + 26], (uint16_t)(fresh & 0xffff));
-    return K->sd_write_block(lba, sector);
+    return fat_flush() && K->sd_write_block(lba, sector);
 }
+
+bool ubiqos_fat_mkdir(const char *path) { return fat_done(make_dir(path)); }
 
 // Remove a directory, provided it is empty. "Empty" means nothing in it but its
 // own "." and "..", which every directory has and neither of which counts.
@@ -1215,7 +1254,7 @@ bool ubiqos_fat_mkdir(const char *path) {
 // The entry is deleted before the clusters are freed, the same order as for a
 // file: the other way round would leave a name pointing at clusters that had
 // been handed to somebody else.
-bool ubiqos_fat_rmdir(const char *path) {
+static bool remove_dir(const char *path) {
     ubiqos_fat_forget_read_cache();
     if (!mounted) return false;
 
@@ -1256,6 +1295,8 @@ bool ubiqos_fat_rmdir(const char *path) {
     fat_free_chain(cluster);
     return true;
 }
+
+bool ubiqos_fat_rmdir(const char *path) { return fat_done(remove_dir(path)); }
 
 // Take the card again from the beginning. Mounting happens once at startup, so
 // a card swapped while the board is running is not seen -- and a swapped card
