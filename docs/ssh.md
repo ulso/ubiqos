@@ -91,8 +91,12 @@ goes out as it is read from the card, and what is written goes to the card as
 it arrives, through 16 kB -- or 4 kB on a board without the memory for that.
 
 On the Fruit Jam, over the cable, a megabyte comes from the card at 220 kB/s and
-goes to it at 29. What sets the second figure is the card, which is written a
-sector at a time.
+goes to it at 117. Two copies at once go to it at about 20 together: the card is
+told of a file's new length when another is written, and that takes it 0.2 seconds.
+
+A file that has just been sent may be without its last moments if the power goes:
+the card is told of its length after a quarter of a second of quiet, or every two
+seconds while it goes on. `fsync` does it at once.
 
 What FAT or the board does not do, and what happens instead:
 
@@ -133,8 +137,8 @@ turned away at once. Nobody is dropped for being quiet alone.
 Everybody does wait for a key exchange, 0.3 seconds of arithmetic at 150 MHz,
 and for a file operation: one client's write is on the card before another's
 key is looked at. On the Fruit Jam a key in a shell is answered in 30 ms, also
-while a file is fetched from the board; while one is sent to it, in 0.2 seconds
-and at worst 0.8.
+while a file is fetched from the board or sent to it, though in the second case it
+can now and then be 0.7 seconds.
 
 **No new keys in the middle of a session.** OpenSSH asks for them after 64 GB; a
 client set to ask sooner (`RekeyLimit`) is told no and disconnected.
