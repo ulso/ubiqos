@@ -91,8 +91,9 @@ goes out as it is read from the card, and what is written goes to the card as
 it arrives, through 16 kB -- or 4 kB on a board without the memory for that.
 
 On the Fruit Jam, over the cable, a megabyte comes from the card at 220 kB/s and
-goes to it at 117. Two copies at once go to it at about 20 together: the card is
-told of a file's new length when another is written, and that takes it 0.2 seconds.
+goes to it at 117. Two copies at once are much slower: two of 200 kB, there and
+back, take 15 seconds. The card is told of one file's new length each time the
+other is written, and that takes it 0.2 seconds.
 
 A file that has just been sent may be without its last moments if the power goes:
 the card is told of its length after a quarter of a second of quiet, or every two
