@@ -137,10 +137,18 @@ static int32_t var_stat_nth(const char *dirpath, uint32_t index,
     return 0;
 }
 
+// Everything here is made as it is asked for, so it is as new as it can be.
+static int32_t var_info(const char *path, uint32_t index, char *name_out, uint32_t *size_out, uint32_t *mtime_out) {
+    const int32_t attr = index == UBIQOS_FS_ITSELF ? var_stat(path, size_out) : var_stat_nth(path, index, name_out, size_out);
+    if (attr >= 0) *mtime_out = ubiqos_clock_utc();
+    return attr;
+}
+
 static const ubiqos_fsops_t var_ops = {
     .read_at  = var_read_at,
     .stat_nth = var_stat_nth,
     .stat     = var_stat,
+    .info     = var_info,
 };
 
 void ubiqos_varfs_init(void) {

@@ -169,6 +169,13 @@ typedef struct {
     // Module scanning: find the nth file with this extension, then read it.
     bool    (*find_nth)(const char *ext_3, uint32_t index, char *name_out);
     int32_t (*read_file)(const char *name_83, uint8_t *buf, uint32_t max_len);
+    // stat and stat_nth in one, and when the file was last changed: seconds UTC,
+    // 0 when nothing knows. UBIQOS_FS_ITSELF for index is the path itself. A
+    // volume without it has no times. At the end, and a volume is made with the
+    // kernel it runs in, so no older table is read past its end.
+    int32_t (*info)(const char *path, uint32_t index, char *name_out, uint32_t *size_out, uint32_t *mtime_out);
+    // Say when it was changed; 0 for now.
+    bool    (*touch)(const char *path, uint32_t utc);
 } ubiqos_fsops_t;
 
 // --- LIBRARY MODULES ------------------------------------------------------
@@ -229,7 +236,9 @@ typedef struct {
 //
 // Version 12 added sd_write_blocks, for a filesystem with more than one sector
 // to put in a row.
-#define UBIQOS_KERNEL_API_ABI 12
+//
+// Version 13 added the wall clock, for a filesystem that dates its files.
+#define UBIQOS_KERNEL_API_ABI 13
 
 // Pin function numbers, which are the SDK's and are passed straight through.
 // Here so that a library needs no SDK header at all -- only this one.
@@ -471,6 +480,15 @@ typedef struct {
     // Sectors that follow each other, in one go. A card takes hardly longer over
     // thirty of them than over one, so whatever has them together should say so.
     bool   (*sd_write_blocks)(uint32_t lba, const uint8_t *buf, uint32_t count);
+
+    // --- version 13 --------------------------------------------------------
+
+    // The wall clock: seconds since 1970 UTC, 0 until somebody has told us. And
+    // what a clock on the wall here says at such a moment, and back, summer time
+    // counted as it was then -- FAT keeps its times so.
+    uint32_t (*clock_utc)(void);
+    uint32_t (*clock_to_local)(uint32_t utc);
+    uint32_t (*clock_from_local)(uint32_t local);
 } ubiqos_kernel_api_t;
 
 // One table for every library, which is the simple thing and not the right one
@@ -996,6 +1014,8 @@ static inline const ubiqos_split_t *ubiqos_module_split(const ubiqos_module_head
 #define SYS_INTERRUPT 72u   // a0 = path -> 1 consumed (a command was ended), 0 pass it on
 #define SYS_PATH      73u   // a0 = &ubiqos_fs_path_t -> a0 = 0, -1 refused
 #define SYS_CHILDPULSE 74u  // a0 = pulse type, 0 for none: told when a child ends
+#define SYS_FSINFO    75u   // a0 = &ubiqos_fs_info_t -> a0 = attr byte, -1 none
+#define SYS_FSTOUCH   76u   // a0 = path, a1 = seconds UTC, 0 for now -> a0 = 0, -1 refused
 #define SYS_KEYS      71u   // a0 = UBIQOS_KEY_OP_*, a1 = &ubiqos_keyreq_t
 #define SYS_CONFIG    68u   // a0 = UBIQOS_CFG_*, a1 = buffer, a2 = length
                             //   -> a0 = the length written, or for the password
@@ -1274,6 +1294,8 @@ typedef struct {
 #define UBIQOS_MSG_FS_PATH   19u   // data = ubiqos_fs_path_t
 // The settings kept in flash, rewritten: a sector erase again.
 #define UBIQOS_MSG_FS_CONFIG 20u   // data = ubiqos_cfgreq_t
+#define UBIQOS_MSG_FS_INFO   21u   // data = ubiqos_fs_info_t
+#define UBIQOS_MSG_FS_TOUCH  22u   // data = ubiqos_fs_touch_t
 
 // Where a program not in flash is looked for: directories, each naming its
 // volume first, separated by colons -- "/sd/bin:/sd". One list for the whole
@@ -2742,6 +2764,51 @@ static inline int32_t ubiqos_fs_stat(const char *name, uint32_t *size_out)
 {
     ubiqos_fs_stat_t r = { name, size_out };
     return ubiqos_syscall(SYS_FSSTAT, (uint32_t)(uintptr_t)&r, 0, 0);
+}
+
+// All there is to know of a file, or of the nth in a directory: what ubiqos_fs_stat
+// and ubiqos_fs_dir_at say, and when it was last changed. A call of its own, so
+// that a program built before there were times goes on meaning what it meant.
+#define UBIQOS_FS_ITSELF 0xffffffffu
+typedef struct {
+    const char *path;
+    uint32_t index;    // which in the directory, or UBIQOS_FS_ITSELF for path
+    char    *name;     // UBIQOS_DIRNAME_MAX bytes out; may be null for ITSELF
+    uint32_t size;     // out
+    uint32_t mtime;    // out: seconds since 1970 UTC, 0 when it is not known
+    uint32_t local;    // out: the same as a clock on the wall here said it, or 0
+} ubiqos_fs_info_t;
+
+// The attribute byte, or -1 for no such file or past the last.
+static inline int32_t ubiqos_fs_info(ubiqos_fs_info_t *i)
+{
+    return ubiqos_syscall(SYS_FSINFO, (uint32_t)(uintptr_t)i, 0, 0);
+}
+
+// Say when a file was last changed, which is how a copy keeps its original's
+// date. 0 is now. FAT counts in twos, so an odd second becomes the one before.
+typedef struct { const char *path; uint32_t utc; } ubiqos_fs_touch_t;
+
+static inline int32_t ubiqos_fs_touch(const char *path, uint32_t utc)
+{
+    ubiqos_fs_touch_t t = { path, utc };
+    return ubiqos_syscall(SYS_FSTOUCH, (uint32_t)(uintptr_t)&t, 0, 0);
+}
+
+// Seconds since 1970 as year, month, day, hour, minute and second. Howard
+// Hinnant's algorithm: the year begins in March, so that a leap day is its last.
+static inline void ubiqos_civil(uint32_t t, uint32_t out[6])
+{
+    const uint32_t z = t / 86400u + 719468u, era = z / 146097u, doe = z % 146097u;
+    const uint32_t yoe = (doe - doe / 1460u + doe / 36524u - doe / 146096u) / 365u;
+    const uint32_t doy = doe - (365u * yoe + yoe / 4u - yoe / 100u);
+    const uint32_t mp = (5u * doy + 2u) / 153u;
+    out[1] = mp < 10 ? mp + 3 : mp - 9;
+    out[0] = yoe + era * 400u + (out[1] <= 2);
+    out[2] = doy - (153u * mp + 2u) / 5u + 1u;
+    out[3] = t / 3600u % 24u;
+    out[4] = t / 60u % 60u;
+    out[5] = t % 60u;
 }
 
 // Both names, because a syscall's arguments are registers and the server needs

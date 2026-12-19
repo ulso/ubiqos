@@ -204,12 +204,22 @@ uint32_t ubiqos_clock_utc(void)
     return base_utc + (uint32_t)((time_us_64() - base_us) / 1000000u);
 }
 
-uint32_t ubiqos_clock_local(void)
+uint32_t ubiqos_clock_to_local(uint32_t utc)
 {
-    if (!have_it) return 0;
-    const uint32_t utc = ubiqos_clock_utc();
     const int32_t off = in_summer(utc) ? zone.dst_min : zone.std_min;
     return (uint32_t)((int64_t)utc + off * 60);
+}
+
+// Only the file server asks, for a file's date; see IN_FLASH.
+IN_FLASH uint32_t ubiqos_clock_from_local(uint32_t local)
+{
+    const uint32_t summer = (uint32_t)((int64_t)local - zone.dst_min * 60);
+    return in_summer(summer) ? summer : (uint32_t)((int64_t)local - zone.std_min * 60);
+}
+
+uint32_t ubiqos_clock_local(void)
+{
+    return have_it ? ubiqos_clock_to_local(ubiqos_clock_utc()) : 0;
 }
 
 // A civil date to days since the epoch: Hinnant's again, the other way.

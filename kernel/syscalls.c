@@ -754,6 +754,18 @@ uint32_t ubiqos_trap_handler(ubiqos_frame_t *frame) {
             }
             return ubiqos_switch(sp);
         }
+        case SYS_FSINFO:
+            if (!fs_request(UBIQOS_MSG_FS_INFO, (void*)(uintptr_t)frame->a0)) {
+                frame->a0 = (uint32_t)-1;
+                break;
+            }
+            return ubiqos_switch(sp);
+        case SYS_FSTOUCH:
+            if (!fs_request(UBIQOS_MSG_FS_TOUCH, (void*)(uintptr_t)frame->a0)) {
+                frame->a0 = (uint32_t)-1;
+                break;
+            }
+            return ubiqos_switch(sp);
         case SYS_FSSTAT:
             if (!fs_request(UBIQOS_MSG_FS_STAT, (void*)(uintptr_t)frame->a0)) {
                 frame->a0 = (uint32_t)-1;

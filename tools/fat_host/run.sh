@@ -11,6 +11,7 @@ sed -i '' 's/^#error "UbiqOS does not know how.*/int32_t ubiqos_syscall(uint32_t
 echo '#include <string.h>' > "$O/common/ubiqos_string.h"
 W=; grep -q fat_dirty "$O/modules/fat32lib/fat32lib.c" && W=-DWRITES_LATER    # an older one can be measured too
 grep -q ubiqos_fat_settle "$O/modules/fat32lib/fat32lib.c" && W="$W -DSETTLES"
+grep -q fat_touch "$O/modules/fat32lib/fat32lib.c" && W="$W -DKEEPS_TIMES"
 clang $W -g -O1 -w -fsanitize=address,undefined -fno-sanitize-recover=undefined "$O/tools/fat_host/fattest.c" -o "$O/fattest" || exit 1
 
 attach() { hdiutil attach -imagekey diskimage-class=CRawDiskImage "$@" 2> /dev/null | head -1 | awk '{print $1}'; }
@@ -34,9 +35,13 @@ worn() {
     sound "$i" > "$i.fsck"; [ "$(grep -vc "files, .* free" "$i.fsck")" = 0 ] || { echo "FAIL  seed $1: fsck"; cat "$i.fsck"; return 1; }
     local mnt="$O/mnt$1"; mkdir -p "$mnt"; local d; d=$(attach -readonly -nobrowse -mountpoint "$mnt" "$i")
     python3 - "$i.sums" "$mnt" <<'PY' || { hdiutil detach "$d" > /dev/null 2>&1; return 1; }
-import os, sys
+import os, sys, time
+# macOS takes the time of day on a card with the summer time there is now, not the
+# one there was then, so a file from the other half of the year is an hour out.
+now = time.localtime().tm_gmtoff
+shown = lambda t: t and t + time.localtime(t).tm_gmtoff - now
 want = {}
-for l in open(sys.argv[1]): h, n, p = l.rstrip("\n").split(" ", 2); want[p.lower()] = (h, int(n))
+for l in open(sys.argv[1]): h, n, t, p = l.rstrip("\n").split(" ", 3); want[p.lower()] = (h, int(n), shown(int(t)))
 have = {}
 for at, ds, fs in os.walk(sys.argv[2]):
     ds[:] = [d for d in ds if not d.startswith(".")]
@@ -44,9 +49,9 @@ for at, ds, fs in os.walk(sys.argv[2]):
         if f.startswith("."): continue
         b = open(os.path.join(at, f), "rb").read(); h = 2166136261
         for c in b: h = ((h ^ c) * 16777619) & 0xffffffff
-        have["./" + os.path.relpath(os.path.join(at, f), sys.argv[2]).lower()] = (f"{h:08x}", len(b))
+        have["./" + os.path.relpath(os.path.join(at, f), sys.argv[2]).lower()] = (f"{h:08x}", len(b), int(os.stat(os.path.join(at, f)).st_mtime) if any(v[2] for v in want.values()) else 0)
 if have != want: print("FAIL  macOS reads something else:", set(have.items()) ^ set(want.items())); sys.exit(1)
-print(f"ok    macOS finds the same {len(have)} files, and fsck nothing to say")
+print(f"ok    macOS finds the same {len(have)} files with the same dates, and fsck nothing to say")
 PY
     hdiutil detach "$d" > /dev/null 2>&1
 }

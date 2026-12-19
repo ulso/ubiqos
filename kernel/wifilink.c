@@ -21,6 +21,7 @@
 #include "../common/ubiqos_abi.h"
 #include "moddir.h"
 #include "io.h"
+#include "clock.h"
 #include "sdcard.h"
 
 void ubiqos_print(const char *s);
@@ -192,6 +193,9 @@ const ubiqos_kernel_api_t ubiqos_kernel_api = {
     .pin_release       = ubiqos_pin_release,
     .pin_owner         = ubiqos_pin_owner,
     .sd_write_blocks   = ubiqos_sd_write_blocks,
+    .clock_utc         = ubiqos_clock_utc,
+    .clock_to_local    = ubiqos_clock_to_local,
+    .clock_from_local  = ubiqos_clock_from_local,
 };
 
 // The entries wifilib publishes, in the order its table documents them.

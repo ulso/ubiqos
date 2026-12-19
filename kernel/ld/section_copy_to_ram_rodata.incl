@@ -35,6 +35,7 @@ SECTIONS
         *(.text.flash.*)
         *lwip/src/core/ipv6/*.o(.text* .rodata*)
         */apps/mdns/*.o(.text* .rodata*)
+        *kernel/lwipmdns.c.o(.text* .rodata*)
         *lwip/src/core/dns.c.o(.text* .rodata*)
         *lwip/src/core/ipv4/dhcp.c.o(.text* .rodata*)
         *lwip/src/core/ipv4/igmp.c.o(.text* .rodata*)

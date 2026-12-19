@@ -8,6 +8,7 @@
 #include <stdbool.h>
 #include "../../../common/ubiqos_abi.h"
 #include "io.h"
+#include "clock.h"
 #include "pico/time.h"
 
 void ubiqos_print(const char *s);
@@ -53,4 +54,9 @@ const ubiqos_kernel_api_t ubiqos_kernel_api = {
     .pin_claim      = ubiqos_pin_claim,
     .pin_release    = ubiqos_pin_release,
     .pin_owner      = ubiqos_pin_owner,
+#if !UBIQOS_NODE                                  // which has no wall clock
+    .clock_utc        = ubiqos_clock_utc,
+    .clock_to_local   = ubiqos_clock_to_local,
+    .clock_from_local = ubiqos_clock_from_local,
+#endif
 };

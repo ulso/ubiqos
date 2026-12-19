@@ -22,6 +22,7 @@
 #include <stdbool.h>
 #include "../common/modules.h"
 #include "fat32.h"
+#include "clock.h"
 #include "vfs.h"
 #include "io.h"
 #include "usbdev.h"
@@ -379,6 +380,32 @@ static int32_t handle(int32_t from, const ubiqos_msg_t *m) {
         }
         if (n > 0) ubiqos_io_file_advance(r->fd, from, (uint32_t)n);
         return n;
+    }
+    case UBIQOS_MSG_FS_INFO: {
+        ubiqos_fs_info_t *i = (ubiqos_fs_info_t*)m->data;
+        char unwanted[UBIQOS_DIRNAME_MAX];
+        char *name = i->name ? i->name : unwanted;
+        const bool itself = i->index == UBIQOS_FS_ITSELF;
+        i->size = i->mtime = i->local = 0;
+        make_abs(from, i->path, abs, sizeof(abs));
+        if (!abs[1]) return itself ? UBIQOS_ATTR_DIRECTORY : ubiqos_vfs_root_nth(i->index, name, &i->size);
+        const char *rest;
+        const ubiqos_fsops_t *ops = ubiqos_vfs_split(abs, &rest);
+        if (!ops) return -1;
+        // A volume that has no times says the rest as it always did.
+        if (!ops->info) {
+            if (itself) return ops->stat ? ops->stat(rest, &i->size) : -1;
+            return ops->stat_nth ? ops->stat_nth(rest, i->index, name, &i->size) : -1;
+        }
+        const int32_t attr = ops->info(rest, i->index, name, &i->size, &i->mtime);
+        if (i->mtime) i->local = ubiqos_clock_to_local(i->mtime);
+        return attr;
+    }
+    case UBIQOS_MSG_FS_TOUCH: {
+        const ubiqos_fs_touch_t *t = (const ubiqos_fs_touch_t*)m->data;
+        make_abs(from, t->path, abs, sizeof(abs));
+        VOLUME_OR_FAIL(touch);
+        return ops->touch(rest, t->utc) ? 0 : -1;
     }
     case UBIQOS_MSG_FS_STAT: {
         const ubiqos_fs_stat_t *r = (const ubiqos_fs_stat_t*)m->data;

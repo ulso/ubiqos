@@ -19,6 +19,12 @@ uint32_t ubiqos_clock_utc(void);
 // The same with the configured offset applied. This is what a person reads.
 uint32_t ubiqos_clock_local(void);
 
+// What a clock on the wall here says at a moment, and the moment it says it, with
+// the summer time of that moment and not of now. An hour that comes twice in the
+// autumn is taken for the first of them.
+uint32_t ubiqos_clock_to_local(uint32_t utc);
+uint32_t ubiqos_clock_from_local(uint32_t local);
+
 // Set from UTC seconds. Records the uptime it was true at, so the clock keeps
 // running between one answer from the network and the next.
 void ubiqos_clock_set(uint32_t utc_seconds);

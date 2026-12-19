@@ -120,6 +120,51 @@ static bool settle(void);                  // see with the writing, below
 // clusters cost the square of its length.
 static uint32_t alloc_hint = 2;
 
+// --- WHEN -----------------------------------------------------------------
+//
+// An entry has a date and a time of day, two halfwords: years from 1980, and the
+// seconds in twos. What a clock on the wall said, with nothing about where the
+// wall was; every reader takes it for its own, and so does this. Kept here with
+// the date on top, so that one number is later than another when it should be.
+
+static uint32_t to_stamp(uint32_t utc) {
+    uint32_t c[6];
+    if (!utc) return 0;
+    ubiqos_civil(K->clock_to_local(utc), c);
+    if (c[0] < 1980 || c[0] > 2107) return 0;
+    return (c[0] - 1980) << 25 | c[1] << 21 | c[2] << 16 | c[3] << 11 | c[4] << 5 | c[5] / 2;
+}
+
+// 0 for an entry without a date, which is what this wrote until 19 Dec 2026.
+static uint32_t from_stamp(uint32_t v) {
+    const uint32_t m = v >> 21 & 15, d = v >> 16 & 31;
+    if (!m || m > 12 || !d) return 0;
+    const uint32_t y = 1980 + (v >> 25) - (m <= 2);           // the year from March
+    const uint32_t doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;
+    const uint32_t days = y * 365 + y / 4 - y / 100 + y / 400 + doy - 719468;
+    return K->clock_from_local(days * 86400 + (v >> 11 & 31) * 3600 + (v >> 5 & 63) * 60 + (v & 31) * 2);
+}
+
+static void wr16(uint8_t *p, uint16_t v);
+
+// Changed, and looked at, which FAT keeps the day of. Without a clock it keeps
+// what it had.
+static void stamp(uint8_t *entry, uint32_t when) {
+    if (!when) return;
+    wr16(entry + 18, (uint16_t)(when >> 16));
+    wr16(entry + 22, (uint16_t)when);
+    wr16(entry + 24, (uint16_t)(when >> 16));
+}
+
+// And made, as well.
+static void stamp_new(uint8_t *entry) {
+    const uint32_t when = to_stamp(K->clock_utc());
+    if (!when) return;
+    stamp(entry, when);
+    wr16(entry + 14, (uint16_t)when);
+    wr16(entry + 16, (uint16_t)(when >> 16));
+}
+
 static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
 static uint32_t rd32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
@@ -289,6 +334,8 @@ static bool same_name_ci(const char *a, const char *b) {
 // Look a name up in one directory. Shared by every read path, so the walk
 // exists once rather than once per caller. The directory is a parameter now:
 // the root is just the one whose cluster the boot sector names.
+static uint32_t found_stamp;          // when the last one was changed
+
 static bool find_entry(uint32_t dir_cluster, const char *name_83,
                        const char *want_long,
                        uint32_t *cluster_out, uint32_t *size_out, uint8_t *attr_out) {
@@ -311,6 +358,7 @@ static bool find_entry(uint32_t dir_cluster, const char *name_83,
                 if (hit) {
                     *cluster_out = ((uint32_t)rd16(&sector[e + 20]) << 16) | rd16(&sector[e + 26]);
                     *size_out = rd32(&sector[e + 28]);
+                    found_stamp = rd32(&sector[e + 22]);
                     if (attr_out) *attr_out = sector[e + 11];
                     return true;
                 }
@@ -479,6 +527,7 @@ bool ubiqos_fat_find_nth(const char *ext_3, uint32_t index, char *name_out) {
 // One named entry, which is what read_at already does before it reads -- the
 // two helpers were here all along and nothing needed adding to find them.
 int32_t ubiqos_fat_stat(const char *path, uint32_t *size_out) {
+    found_stamp = 0;
     if (!mounted) return -1;
     if (size_out) *size_out = 0;
     if (!settle()) return -1;
@@ -624,6 +673,7 @@ int32_t ubiqos_fat_stat_nth(const char *dirpath, uint32_t index,
                     name_out[11] = 0;
                 }
                 *size_out = rd32(&sector[e + 28]);
+                found_stamp = rd32(&sector[e + 22]);
                 return (int32_t)(uint8_t)sector[e + 11];
             }
         }
@@ -738,6 +788,7 @@ static bool settle(void) {
         wr16(e + 26, (uint16_t)(file.first & 0xffff));
         wr32(e + 28, file.size);
         e[11] = 0x20;                                    // archive, an ordinary file
+        stamp(e, to_stamp(K->clock_utc()));
         ok = K->sd_write_block(file.lba, sector);
     }
     if (!ok) file.on = false;
@@ -1092,6 +1143,7 @@ static bool dir_create(uint32_t dir_cluster, const char *name_83, const char *le
     if (!K->sd_read_block(*lba_out, sector)) return false;
     for (int i = 0; i < 11; i++) sector[*off_out + i] = (uint8_t)short_11[i];
     for (int i = 11; i < 32; i++) sector[*off_out + i] = 0;
+    stamp_new(&sector[*off_out]);
     return true;
 }
 
@@ -1148,9 +1200,12 @@ static bool rename_entry(const char *from, const char *to) {
     // Everything the new entry has to carry, taken before anything is written:
     // dir_create reuses the same sector buffer, so reading these afterwards
     // would read whatever it left there.
-    uint8_t  attr    = sector[off + 11];
-    uint32_t cluster = ((uint32_t)rd16(&sector[off + 20]) << 16) | rd16(&sector[off + 26]);
-    uint32_t size    = rd32(&sector[off + 28]);
+    // That is all that comes after the name: the attributes, the times, which a new
+    // name does not change, the first cluster and the length. Not byte 12, which
+    // says how the old name was to be shown.
+    uint8_t kept[21];
+    for (int i = 0; i < 21; i++) kept[i] = sector[off + 11 + i];
+    kept[1] = 0;
 
     uint32_t dst_dir = 0; char dst_83[12], dst_leaf[FAT_LFN_MAX + 1];
     if (!resolve_parent(to, &dst_dir, dst_83, dst_leaf)) return false;
@@ -1174,10 +1229,7 @@ static bool rename_entry(const char *from, const char *to) {
     // already been erased, and every call in the chain returned true. That cost
     // a file, and the comment above about which order is safe was beside the
     // point: the order was right and the buffer was wrong.
-    sector[dst_off + 11] = attr;
-    wr16(&sector[dst_off + 20], (uint16_t)(cluster >> 16));
-    wr16(&sector[dst_off + 26], (uint16_t)(cluster & 0xffffu));
-    wr32(&sector[dst_off + 28], size);
+    for (int i = 0; i < 21; i++) sector[dst_off + 11 + i] = kept[i];
     if (!fat_flush() || !K->sd_write_block(dst_lba, sector)) return false;
 
     // And only now does the old name go. dir_find is repeated because the
@@ -1298,11 +1350,10 @@ static int32_t write_file(const char *path, uint32_t offset,
     }
 
     // The length is the last thing the card is told, so a file only ever claims
-    // bytes that are already there -- and clusters that are already its own.
-    if (offset + len > file.size) {
-        file.size = offset + len;
-        file.owed = true;
-    }
+    // bytes that are already there -- and clusters that are already its own. And
+    // with it when, which is news even if the length is not.
+    if (offset + len > file.size) file.size = offset + len;
+    file.owed = true;
     file.bytes += len;
     return (int32_t)len;
 }
@@ -1353,6 +1404,8 @@ static bool make_dir(const char *path) {
     wr16(&sector[26], (uint16_t)(fresh & 0xffff));
     sector[32] = '.'; sector[33] = '.';
     sector[32 + 11] = 0x10;
+    stamp_new(&sector[0]);
+    stamp_new(&sector[32]);
     uint32_t up = (dir == root_cluster) ? 0 : dir;
     wr16(&sector[32 + 20], (uint16_t)(up >> 16));
     wr16(&sector[32 + 26], (uint16_t)(up & 0xffff));
@@ -1417,6 +1470,26 @@ static bool remove_dir(const char *path) {
 
 bool ubiqos_fat_rmdir(const char *path) { return let_go() && fat_done(remove_dir(path)); }
 
+// One entry, or the nth of a directory, and when it was changed.
+static int32_t fat_info(const char *path, uint32_t index, char *name_out, uint32_t *size_out, uint32_t *mtime_out) {
+    const int32_t attr = index == UBIQOS_FS_ITSELF ? ubiqos_fat_stat(path, size_out)
+                                                   : ubiqos_fat_stat_nth(path, index, name_out, size_out);
+    *mtime_out = attr < 0 ? 0 : from_stamp(found_stamp);
+    return attr;
+}
+
+// Change only that. What the file is owed goes first, or the next quiet moment
+// would put today's date over this one.
+static bool fat_touch(const char *path, uint32_t utc) {
+    if (!mounted || !settle()) return false;
+    const uint32_t when = to_stamp(utc ? utc : K->clock_utc());
+    uint32_t dir = 0, lba, off; char name_83[12], leaf[FAT_LFN_MAX + 1];
+    if (!when || !resolve_parent(path, &dir, name_83, leaf)) return false;
+    if (!dir_find(dir, name_83, leaf, &lba, &off, 0, 0)) return false;
+    stamp(&sector[off], when);
+    return K->sd_write_block(lba, sector);
+}
+
 // Take the card again from the beginning. Mounting happens once at startup, so
 // a card swapped while the board is running is not seen -- and a swapped card
 // needs the whole conversation repeated, not just the boot sector reread, since
@@ -1454,6 +1527,8 @@ const ubiqos_fsops_t ubiqos_fat_ops = {
     .stat      = ubiqos_fat_stat,
     .find_nth  = ubiqos_fat_find_nth,
     .read_file = ubiqos_fat_read_file,
+    .info      = fat_info,
+    .touch     = fat_touch,
 };
 
 // --- WHAT THE KERNEL CALLS -------------------------------------------------

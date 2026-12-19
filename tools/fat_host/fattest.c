@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 static int fd;
@@ -31,17 +32,24 @@ static bool sd_write_run(uint32_t lba, const uint8_t *b, uint32_t n) {
 }
 static uint64_t clock_us;
 static uint64_t time_us(void) { return clock_us += 7; }
+// A clock that starts this spring and runs with the other, and this Mac's idea of
+// what that is on the wall, which is the one macOS reads a card with.
+#define SPRING 1774000000u
+static uint32_t utc(void) { return SPRING + (uint32_t)(clock_us / 1000000u); }
+static uint32_t to_local(uint32_t t) { const time_t w = t; struct tm m; localtime_r(&w, &m); return (uint32_t)(t + m.tm_gmtoff); }
+static uint32_t from_local(uint32_t t) { const time_t w = t; struct tm m; gmtime_r(&w, &m); m.tm_isdst = -1; return (uint32_t)mktime(&m); }
 static void print(const char *s) { fputs(s, stderr); }
 static void print_u32(uint32_t v) { fprintf(stderr, "%u", v); }
 static const ubiqos_kernel_api_t api = {
     .abi = UBIQOS_KERNEL_API_ABI, .print = print, .print_u32 = print_u32,
     .sd_read_block = sd_read, .sd_write_block = sd_write, .sd_write_blocks = sd_write_run, .time_us = time_us,
+    .clock_utc = utc, .clock_to_local = to_local, .clock_from_local = from_local,
 };
 
 #define FILES 60
 #define DIRS  6
 #define MOST  200000
-static struct { char path[64]; uint8_t *b; uint32_t n; bool there; } f[FILES];
+static struct { char path[64]; uint8_t *b; uint32_t n, dated, since; bool there; } f[FILES];
 static char dir[DIRS][32];
 static bool dir_there[DIRS];
 static uint32_t r(uint32_t n) { return (uint32_t)random() % n; }
@@ -66,6 +74,11 @@ static void check_file(int i) {
     if (!f[i].there) { if (f[i].path[0] && a >= 0) die("still there", f[i].path); return; }
     if (a < 0) die("missing", f[i].path);
     if (size != f[i].n) die("wrong length", f[i].path);
+#ifdef KEEPS_TIMES
+    uint32_t when = 0, s2;
+    fat_info(f[i].path, UBIQOS_FS_ITSELF, 0, &s2, &when);
+    if (f[i].dated ? when != f[i].dated : when + 2 < f[i].since || when > utc()) die("wrong date", f[i].path);
+#endif
     for (uint32_t at = 0; at < size; ) {
         const uint32_t n = 1 + r(9000);
         const int32_t got = ubiqos_fat_read_at(f[i].path, at, b + at, n < size - at ? n : size - at);
@@ -85,6 +98,15 @@ static void one(void) {
     switch (what) {
     case 0: if (!ubiqos_fat_remove(f[i].path)) die("remove", f[i].path); f[i].there = false; return;
     case 1: {
+#ifdef KEEPS_TIMES
+        // Or a date, anywhere from 1981 to 2060; an even second, and not the hour
+        // that comes twice, which nobody can tell which it was.
+        if (r(2)) {
+            f[i].dated = (378691200u + r(2492985600u / 2u) * 2u) / 86400u * 86400u + 43200u + r(20000) * 2u;
+            if (!fat_touch(f[i].path, f[i].dated)) die("touch", f[i].path);
+            return;
+        }
+#endif
         char old[64];
         strcpy(old, f[i].path);
         name(i);
@@ -108,7 +130,8 @@ static void one(void) {
     }
     if (!f[i].there) {
         name(i);
-        f[i].n = 0;
+        f[i].n = f[i].dated = 0;
+        f[i].since = utc();
         f[i].there = true;
         if (ubiqos_fat_write_at(f[i].path, 0, b, 0) != 0) die("create", f[i].path);
     }
@@ -118,6 +141,8 @@ static void one(void) {
     for (uint32_t k = 0; k < n; k++) b[k] = (uint8_t)random();
     if (ubiqos_fat_write_at(f[i].path, at, b, n) != (int32_t)n) die("write", f[i].path);
     memcpy(f[i].b + at, b, n);
+    f[i].dated = 0;
+    f[i].since = utc();
     if (at + n > f[i].n) f[i].n = at + n;
 }
 
@@ -179,7 +204,11 @@ int main(int argc, char **argv) {
     for (int i = 0; i < FILES; i++) if (f[i].there) {
         uint32_t h = 2166136261u;
         for (uint32_t k = 0; k < f[i].n; k++) h = (h ^ f[i].b[k]) * 16777619u;
-        fprintf(m, "%08x %u .%s\n", h, f[i].n, f[i].path);
+        uint32_t when = 0;
+#ifdef KEEPS_TIMES
+        uint32_t s2; fat_info(f[i].path, UBIQOS_FS_ITSELF, 0, &s2, &when);
+#endif
+        fprintf(m, "%08x %u %u .%s\n", h, f[i].n, when, f[i].path);
     }
     fclose(m);
     printf("ok    %d operations, %lu sector writes, %lu reads\n", ops, writes, reads);

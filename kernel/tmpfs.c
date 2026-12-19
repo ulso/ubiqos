@@ -1,6 +1,7 @@
 #include <string.h>
 #include "vfs.h"
 #include "tlsf.h"
+#include "clock.h"
 #include "../common/ubiqos_abi.h"
 
 // /tmp -- files that live in PSRAM and go when the power does.
@@ -38,6 +39,7 @@ typedef struct {
     uint8_t *data;
     uint32_t size;                // bytes written
     uint32_t cap;                 // bytes allocated
+    uint32_t mtime;               // seconds UTC; 0 for before the clock was set
     bool     used;
 } tmpfile_t;
 
@@ -83,6 +85,7 @@ static tmpfile_t *create(const char *path) {
         files[i].name[k] = 0;
         files[i].data = 0;
         files[i].size = files[i].cap = 0;
+        files[i].mtime = ubiqos_clock_utc();
         files[i].used = true;
         return &files[i];
     }
@@ -136,6 +139,7 @@ static int32_t tmp_write_at(const char *path, uint32_t offset, const uint8_t *bu
     for (uint32_t i = f->size; i < offset; i++) f->data[i] = 0;
     for (uint32_t i = 0; i < len; i++) f->data[offset + i] = buf[i];
     if (offset + len > f->size) f->size = offset + len;
+    if (len) f->mtime = ubiqos_clock_utc();
     return (int32_t)len;
 }
 
@@ -179,8 +183,19 @@ static int32_t tmp_stat(const char *path, uint32_t *size_out) {
     return 0;
 }
 
-static int32_t tmp_stat_nth(const char *dirpath, uint32_t index,
-                            char *name_out, uint32_t *size_out) {
+static bool tmp_touch(const char *path, uint32_t utc) {
+    tmpfile_t *f = find(path);
+    if (!f) return false;
+    f->mtime = utc ? utc : ubiqos_clock_utc();
+    return true;
+}
+
+static int32_t tmp_info(const char *dirpath, uint32_t index, char *name_out, uint32_t *size_out, uint32_t *mtime_out) {
+    if (index == UBIQOS_FS_ITSELF) {
+        const tmpfile_t *f = find(dirpath);
+        if (f) *mtime_out = f->mtime;
+        return tmp_stat(dirpath, size_out);
+    }
     if (!dirpath || dirpath[0] != '/' || dirpath[1]) return -1;   // no subdirectories
     uint32_t seen = 0;
     for (int i = 0; i < TMP_MAX_FILES; i++) {
@@ -190,9 +205,15 @@ static int32_t tmp_stat_nth(const char *dirpath, uint32_t index,
         while (files[i].name[k]) { name_out[k] = files[i].name[k]; k++; }
         name_out[k] = 0;
         if (size_out) *size_out = files[i].size;
+        *mtime_out = files[i].mtime;
         return 0;
     }
     return -1;
+}
+
+static int32_t tmp_stat_nth(const char *dirpath, uint32_t index, char *name_out, uint32_t *size_out) {
+    uint32_t unwanted;
+    return tmp_info(dirpath, index, name_out, size_out, &unwanted);
 }
 
 const ubiqos_fsops_t ubiqos_tmpfs_ops = {
@@ -202,6 +223,8 @@ const ubiqos_fsops_t ubiqos_tmpfs_ops = {
     .rename   = tmp_rename,
     .stat_nth = tmp_stat_nth,
     .stat     = tmp_stat,
+    .info     = tmp_info,
+    .touch    = tmp_touch,
 };
 
 // Modules are loaded from here only if the search path names /tmp, which by
