@@ -100,7 +100,7 @@ if PART == "directories":
     d = run(["diff", "-r", W + "/tree", W + "/back"])
     check("scp -r there and back", r.returncode == 0 and r2.returncode == 0 and d.returncode == 0, (r.stderr, r2.stderr, d.stdout))
     r = sftp("ls -la /sd/tree/a/b\n")
-    check("a listing of sixty", r.stdout.count(b"number") == 60 and b" .." in r.stdout, r.stdout)
+    check("a listing of sixty", r.stdout.count(b"number") == 60 and r.stdout.count(b" ..") == 1 and r.stdout.count(b"drwx") == 2, r.stdout)
     r = sftp("ls -l /\npwd\n")
     check("the root lists the volumes", all(x in r.stdout for x in (b" sd", b" tmp", b"Remote working directory: /")), r.stdout)
     r = sftp("mkdir /sd/new\nmkdir /sd/empty\nls -a /sd/empty\nrename /sd/relative /sd/new/moved\nrm /sd/f513\nrmdir /sd/empty\n")
@@ -245,7 +245,16 @@ if PART == "room":
     # one connection, several sessions after each other
     m = subprocess.Popen([*SSH[:-1], "-MN", "-S", W + "/ctl", H], env=ENV); time.sleep(1.5)
     rs = [run(["scp", "-F", "/dev/null", "-o", f"ControlPath={W}/ctl", "-P", str(PORT), f"{H}:/sd/log", W + "/down"]) for _ in range(5)]
-    check("five copies over one login", all(r.returncode == 0 for r in rs), [r.stderr for r in rs]); m.terminate(); m.wait()
+    check("five copies over one login", all(r.returncode == 0 for r in rs), [r.stderr for r in rs])
+    put(W + "/long", blob(3_000_000)); put(ROOT + "/sd/long", blob(3_000_000))
+    mux = ["scp", "-F", "/dev/null", "-o", f"ControlPath={W}/ctl", "-o", "BatchMode=yes", "-P", str(PORT)]
+    for what, args in (("up", [W + "/long", f"{H}:/sd/cut"]), ("down", [f"{H}:/sd/long", W + "/cut"])):
+        for wait in (0.25, 0.4, 0.6):
+            k = subprocess.Popen([*mux, *args], stderr=subprocess.DEVNULL, start_new_session=True); time.sleep(wait)
+            early = k.poll() is None; os.killpg(k.pid, signal.SIGKILL); k.wait(); time.sleep(1.5)
+            r = run([*mux, f"{H}:/sd/log", W + "/down"])
+            check(f"killed {wait} s into a copy {what}, the login still works", early and r.returncode == 0, (early, r.stderr))
+    m.terminate(); m.wait()
 
 # --- rubbish ---
 if PART == "rubbish":

@@ -82,6 +82,5 @@ int32_t  ubiqos_fs_rename(const char *from, const char *to);
 int32_t  ubiqos_fs_dir_at(const char *path, uint32_t index, char *name_out, uint32_t *size_out);
 int32_t  ubiqos_mkdir(const char *path);
 int32_t  ubiqos_rmdir(const char *path);
-void     ubiqos_pretty_name(const char *raw, char *out);
 
 #endif

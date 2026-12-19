@@ -257,6 +257,14 @@ int32_t ubiqos_fs_dir_at(const char *path, uint32_t index, char *name_out, uint3
     if (!d) return -1;
     const struct dirent *e;
     int32_t attr = -1;
+    // A subdirectory on FAT has these, padded as every short name is.
+    if (on_fat(path) && index < 2) {
+        closedir(d);
+        strcpy(name_out, index ? "..         " : ".          ");
+        *size_out = 0;
+        return UBIQOS_ATTR_DIRECTORY;
+    }
+    if (on_fat(path)) index -= 2;
     while ((e = readdir(d))) {
         if (e->d_name[0] == '.' || strlen(e->d_name) >= UBIQOS_DIRNAME_MAX) continue;
         if (index--) continue;
@@ -270,4 +278,3 @@ int32_t ubiqos_fs_dir_at(const char *path, uint32_t index, char *name_out, uint3
 }
 int32_t ubiqos_mkdir(const char *path) { char p[1024]; return on_fat(path) && !mkdir(real(path, p), 0755) ? 0 : -1; }
 int32_t ubiqos_rmdir(const char *path) { char p[1024]; return on_fat(path) && !rmdir(real(path, p)) ? 0 : -1; }
-void ubiqos_pretty_name(const char *raw, char *out) { strcpy(out, raw); }

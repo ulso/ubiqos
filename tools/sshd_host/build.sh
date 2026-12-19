@@ -6,7 +6,9 @@ M=${MBEDTLS_DIR:-$HOME/.pico-sdk/sdk/2.3.1/lib/mbedtls}       # 3.6, as the boar
 mkdir -p "$O/common" "$O/modules/sshd" "$O/third_party" "$O/obj" || exit 1
 # sshd includes ../../common/ubiqos_abi.h, so it is compiled from a tree where
 # that is the one here.
-cp "$R/tools/sshd_host/ubiqos_abi.h" "$O/common/" || exit 1
+# This one thing is the board's own, taken from its header.
+{ cat "$R/tools/sshd_host/ubiqos_abi.h" | sed '$d'
+  sed -n '/^static inline void ubiqos_pretty_name/,/^}/p' "$R/common/ubiqos_abi.h"; echo '#endif'; } > "$O/common/ubiqos_abi.h"
 cp "$R"/modules/sshd/*.[ch] "$O/modules/sshd/" || exit 1
 ln -sfn "$R/third_party/mlkem768" "$O/third_party/mlkem768"
 F="-g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined"

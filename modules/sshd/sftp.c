@@ -783,7 +783,10 @@ bool sftp_step(conn_t *c) {
 
 bool sftp_idle(const conn_t *c) {
     const sftp_t *s = c->sftp;
-    return !s->reading && !s->writing && chan_room(c) >= ANSWER_ROOM;
+    // A WRITE whose data stopped in the middle is over too: the client was
+    // killed, and over a shared login (ControlMaster) the connection lives on.
+    // Waiting for the rest kept the channel, and with it that login, for ever.
+    return !s->reading && (!s->writing || s->w_left) && chan_room(c) >= ANSWER_ROOM;
 }
 
 bool sftp_start(conn_t *c) {
