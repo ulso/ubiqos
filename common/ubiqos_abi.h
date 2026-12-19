@@ -2020,6 +2020,21 @@ typedef struct {
 // needs UBIQOS_DIRNAME_MAX bytes.
 static inline void ubiqos_pretty_name(const char *raw, char *out)
 {
+    // Two short entries do have a dot: a subdirectory's own "." and "..", padded
+    // to eleven like the rest. They came out with their spaces on, so nothing
+    // that compares with "." knew them, and a recursive copy took them for two
+    // more directories.
+    if (raw[0] == '.') {
+        const uint32_t dots = raw[1] == '.' ? 2 : 1;
+        uint32_t i = dots;
+        while (raw[i] == ' ') i++;
+        if (i == 11 && !raw[i]) {
+            for (i = 0; i < dots; i++) out[i] = '.';
+            out[i] = 0;
+            return;
+        }
+    }
+
     uint32_t len = 0;
     bool dotted = false;
     while (raw[len]) { if (raw[len] == '.') dotted = true; len++; }
