@@ -191,6 +191,7 @@ const ubiqos_kernel_api_t ubiqos_kernel_api = {
     .pin_claim         = ubiqos_pin_claim,
     .pin_release       = ubiqos_pin_release,
     .pin_owner         = ubiqos_pin_owner,
+    .sd_write_blocks   = ubiqos_sd_write_blocks,
 };
 
 // The entries wifilib publishes, in the order its table documents them.

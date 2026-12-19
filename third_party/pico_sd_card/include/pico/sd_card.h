@@ -51,11 +51,15 @@ int sd_readblocks_async(uint32_t *buf, uint32_t block, uint block_count);
 int sd_readblocks_scatter_async(uint32_t *control_words, uint32_t block, uint block_count);
 void sd_set_byteswap_on_read(bool swap);
 bool sd_scatter_read_complete(int *status);
-int sd_writeblocks_async(const uint32_t *data, uint32_t sector_num, uint sector_count);
-bool sd_write_complete(int *status);
 
-// LOCAL: bounded wait for the card to leave the programming state after a
-// write. See the definition in sd_card.c.
+// LOCAL: instead of upstream's sd_writeblocks_async and sd_write_complete. Any
+// number of sectors, from any memory at any alignment; `taken` is how many the
+// card said it took. This many at a time are laid out for the DMA.
+#define SD_WRITE_PIECE 4
+int sd_write_sectors(const uint8_t *data, uint32_t address, uint count, uint *taken);
+
+// LOCAL: bounded wait for the card to say it is ready. See the definition in
+// sd_card.c.
 int sd_wait_not_busy(uint32_t ms);
 
 // LOCAL: one line of driver state, for after a failure.

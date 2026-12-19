@@ -451,92 +451,57 @@ bool ubiqos_sd_read_block(uint32_t lba, uint8_t *buf) {
     return true;
 }
 
-// Put the bus back to four bits after a write.
-//
-// sd_writeblocks_async calls sd_set_wide_bus(false) -- "use 1 bit writes for
-// now", says the comment upstream -- and never puts it back. The write itself may well land, but the
-// card and the driver are left one bit wide while use_sdio still says four, so
-// the next READ asks four lines for data arriving on one, the data state
-// machine never returns to waiting_for_cmd, and the bounded wait gives up.
-// Every read after the first write, for ever. That is the flood that filled the
-// screen, and the write was only where it started.
-//
-// So writes are one bit wide and slow, which is upstream's choice and fine, but
-// the bus goes back to four the moment one finishes.
+// Writes are one bit wide -- a sector is 70 us of bus that way and the card takes
+// milliseconds over it -- and reads are four, so the bus goes back when a write is
+// done. Left at one, with use_sdio still saying four, the next read asks four
+// lines for data arriving on one, and so does every read after it.
 static void restore_wide_bus(void) {
     if (use_sdio) sd_set_wide_bus(true);
 }
 
-// Writing over four-bit SDIO, which took three wrong answers to get right.
+// Writing, any number of sectors that follow each other on the card.
 //
-// The first write ever attempted wedged the card, and each of these looked like
-// the cause and was not: the bus left one bit wide after a write (real, fixed),
-// the driver's debug output in the polling loop (real, fixed), and the data
-// state machine not parked where the write path asserts it is -- an assert that
-// -DNDEBUG deletes, so the code proceeded on an assumption nothing checked.
+// One command for all of them, because a card takes as long over one sector as
+// over many: 15 ms each on the Fruit Jam's when they were written one at a time,
+// 19 Dec 2026. It says of every sector whether it arrived whole, and one that did
+// not is sent again, with what came after it.
 //
-// What it actually was: after the data lands, the card spends time programming
-// and answers nothing until it is done. Restoring the bus width during that
-// window sends ACMD6 to a card that will not take a command, and it never came
-// back. The board said so plainly once there was a diagnostic to say it with --
-// both DMA channels idle, transfer finished, card still busy after half a
-// second. Wait for the card first, reconfigure afterwards.
-//
-// Upstream guessed at this from the other end and left the note in
-// sd_writeblocks_async: "probably need a delay between sectors". It is not a
-// delay, it is the card's own answer to CMD13.
-bool ubiqos_sd_write_block(uint32_t lba, const uint8_t *buf) {
+// The bus is put back to four bits only when the card has said that it is done.
+// The first write ever tried did it the other way round: a card that is still
+// programming takes no commands, ACMD6 among them, and it never came back.
+bool ubiqos_sd_write_blocks(uint32_t lba, const uint8_t *buf, uint32_t count) {
     if (needs_init) return false;
-    if (!use_sdio) return spi_write_block(lba, buf);
-    if ((uintptr_t)buf & 3u) return false;
+    if (!use_sdio) {
+        for (uint32_t i = 0; i < count; i++)
+            if (!spi_write_block(lba + i, buf + i * 512u)) return false;
+        return true;
+    }
     if (!ubiqos_sd_sdio_writes_allowed) return false;
     if (ubiqos_sd_failed()) return false;
+    if (sd_set_wide_bus(false) != SD_OK) return sd_fail("the bus would not go to one bit for a write");
 
-    // The same hazard the other way round: DMA reads what the processor wrote,
-    // and a write into PSRAM may still be sitting in the cache when it does.
-    // Not caught in the wild -- reads were what broke -- but it is the same
-    // memory, the same bus and the same DMA, and finding out the hard way
-    // would mean a torn block on the card rather than a wrong listing.
-    if (needs_bounce(buf)) {
-        uint8_t *dst = (uint8_t*)sd_bounce;
-        for (uint32_t i = 0; i < 512; i++) dst[i] = buf[i];
-        buf = dst;
-    }
-
-    if (sd_writeblocks_async((const uint32_t*)(const void*)buf, sdio_address(lba), 1) != SD_OK) {
-        restore_wide_bus();
-        return sd_fail("a write was refused before it started");
-    }
-
-    // Bounded, for the reason above. The driver's own waits give up and return,
-    // and this one has to as well -- otherwise it simply calls them again.
-    int status = SD_OK;
-    uint32_t spins = 0;
-    while (!sd_write_complete(&status)) {
-        if (++spins > 1000000u) {
+    uint32_t tries = 0;
+    for (;;) {
+        uint taken = 0;
+        const int rc = sd_write_sectors(buf, sdio_address(lba), count, &taken);
+        if (rc == SD_OK) break;
+        lba += taken;
+        buf += taken * 512u;
+        count -= taken;
+        if (taken) tries = 0;
+        if (rc == SD_ERR_STUCK || !count || ++tries > 3) {
             restore_wide_bus();
-            return sd_fail("a write did not complete, and a block may be torn");
+            return sd_fail("a write did not complete");
         }
-    }
-    if (status != SD_OK) { restore_wide_bus(); return false; }
-
-    // Wait for the card FIRST, and only then touch the bus width. The other
-    // order was mine and it was wrong: restore_wide_bus sends ACMD6, and a card
-    // that is still programming will not take a command. So the sequence was
-    // write, reconfigure a busy card, then ask why it never came back -- and it
-    // never did, which is exactly what the board reported: both DMA channels
-    // idle, the transfer finished, the card still busy after half a second.
-    //
-    // Upstream's own note two functions down guessed at this from the other
-    // end: "probably need a delay between sectors". The delay is not a guess
-    // here, it is the card's own answer to CMD13.
-    if (sd_wait_not_busy(500) != SD_OK) {
-        restore_wide_bus();
-        return sd_fail("the card stayed busy for half a second after a write");
+        ubiqos_print(rc == SD_ERR_CRC ? "SD: sector " : "SD: the card refused sector ");
+        ubiqos_print_u32(lba);
+        ubiqos_print(rc == SD_ERR_CRC ? " did not arrive whole, sent again\n" : ", sent again\n");
     }
     restore_wide_bus();
     return true;
 }
+
+bool ubiqos_sd_write_block(uint32_t lba, const uint8_t *buf) { return ubiqos_sd_write_blocks(lba, buf, 1); }
 
 // --- THE LIBRARY TABLE ----------------------------------------------------
 //
@@ -571,7 +536,7 @@ static bool sdlib_init(const ubiqos_kernel_api_t *api)
 
 const ubiqos_lib_table_t ubiqos_lib = {
     .abi = UBIQOS_LIB_ABI,
-    .count = 8,
+    .count = 9,
     .fn = {
         (void *)sdlib_init,
         (void *)ubiqos_sd_init,
@@ -581,5 +546,6 @@ const ubiqos_lib_table_t ubiqos_lib = {
         (void *)ubiqos_sd_is_sdio,
         (void *)ubiqos_sd_failed,
         (void *)ubiqos_sd_forget,
+        (void *)ubiqos_sd_write_blocks,
     },
 };

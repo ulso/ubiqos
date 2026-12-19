@@ -56,4 +56,20 @@ receive_loop4:
     in pins, 4
     jmp x-- receive_loop4
     out exec, 16                      ; expected to be a jmp to a state
+
+; LOCAL: a sector to the card, and what the card says to it. After the end bit the
+; line is the card's: two clocks later it sends a start bit, three bits of answer
+; and an end bit, and then holds the line low for as long as it is busy. So the
+; line is let go of at once, and thirty-two bits are taken down blind from there,
+; which needs no waiting for an edge that has already gone by. `in` comes an even
+; number of cycles after the last `out`, so it looks where a read looks.
+public state_send_block:
+    out x, 16
+    wait 0 irq sd_irq_num
+send_block_loop:
+    out pins, 1
+    jmp x-- send_block_loop
+    set pindirs, 0
+    set x, 31
+    jmp receive_loop1 [1]
 ; #endif

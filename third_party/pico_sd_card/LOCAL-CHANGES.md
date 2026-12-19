@@ -251,3 +251,30 @@ there after a power cycle.
 `modules/sdlib/printf.c` changed too: it collects a call's output and hands it
 to `ubiqos_print`, because character-at-a-time `ubiqos_putc` does not reach the
 kernel log, and the Waveshare board has nowhere else to read it.
+
+## Writing is ours
+
+19 Dec 2026. `sd_writeblocks_async` and `sd_write_complete` are gone, and
+`sd_write_sectors` is there instead. Upstream's own note said that more than one
+sector did not work with every card, and looking at what it sent shows why:
+
+- After the CRC it sent sixteen bits more and then drove the line high. But two
+  clocks after the end bit the line is the card's, for its answer and for as long
+  as it is busy, so both drove it.
+- So the answer was never seen. A sector that had not arrived whole counted as
+  written.
+- The next sector followed at once, into a card still busy with the last.
+
+The state machine has a state of its own for it now, `state_send_block`: it lets
+go of the line at the end bit and takes down the thirty-two bits that follow. Then
+`wait 1 pin 0` holds the next sector back until the card is ready. The processor
+lays out the whole of it, CRC included, in `sd_write_stream.h`, so there is one
+DMA channel and no sniffer; `tools/sd_host` runs that and the PIO program against
+a card made of Python.
+
+Any number of sectors go in one CMD25, four at a time through the buffer that
+reading uses, and CMD12 ends it. CMD23 is not used: a card need not know it. A
+sector the card refuses is sent again by `modules/sdlib`.
+
+`dat_sm_park` restarts the state machine too, since one waiting on the pin inside
+an `out exec` is not freed by a jump alone.

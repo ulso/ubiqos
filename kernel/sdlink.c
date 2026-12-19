@@ -3,7 +3,7 @@
 // The driver was kernel/sdcard.c plus the vendored SDIO driver under
 // third_party: 11.6 kB of a kernel that is copied into SRAM at boot and stays
 // there for the life of the machine, for something that matters only once
-// somebody touches the card. It is modules/sdlib now, and this keeps the seven
+// somebody touches the card. It is modules/sdlib now, and this keeps the
 // names the rest of the kernel calls, so fsserver.c and usbmsc.c do not know
 // the difference.
 //
@@ -27,7 +27,7 @@ extern const ubiqos_kernel_api_t ubiqos_kernel_api;
 // The order sdlib publishes them in. Both lists are the interface and neither
 // may be reordered alone.
 enum { SD_INIT_LIB = 0, SD_INIT = 1, SD_TRY_SDIO = 2, SD_READ = 3, SD_WRITE = 4,
-       SD_IS_SDIO = 5, SD_FAILED = 6, SD_FORGET = 7 };
+       SD_IS_SDIO = 5, SD_FAILED = 6, SD_FORGET = 7, SD_WRITE_BLOCKS = 8 };
 
 static const ubiqos_lib_table_t *lib;
 
@@ -35,7 +35,7 @@ static bool ensure_linked(void)
 {
     if (lib) return true;
     lib = ubiqos_lib_link("sdlib", 0);
-    if (!lib || lib->count <= SD_FORGET) { lib = 0; return false; }
+    if (!lib || lib->count <= SD_WRITE_BLOCKS) { lib = 0; return false; }
 
     bool (*init)(const ubiqos_kernel_api_t *) =
         (bool (*)(const ubiqos_kernel_api_t *))lib->fn[SD_INIT_LIB];
@@ -80,6 +80,12 @@ bool ubiqos_sd_write_block(uint32_t lba, const uint8_t *buf)
 {
     if (!lib) return false;
     return ((bool (*)(uint32_t, const uint8_t *))lib->fn[SD_WRITE])(lba, buf);
+}
+
+bool ubiqos_sd_write_blocks(uint32_t lba, const uint8_t *buf, uint32_t count)
+{
+    if (!lib) return false;
+    return ((bool (*)(uint32_t, const uint8_t *, uint32_t))lib->fn[SD_WRITE_BLOCKS])(lba, buf, count);
 }
 
 bool ubiqos_sd_is_sdio(void)

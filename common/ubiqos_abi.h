@@ -226,7 +226,10 @@ typedef struct {
 //
 // Version 11 added the pin registry, so that two drivers cannot quietly want
 // the same pin and a person can be told who has one.
-#define UBIQOS_KERNEL_API_ABI 11
+//
+// Version 12 added sd_write_blocks, for a filesystem with more than one sector
+// to put in a row.
+#define UBIQOS_KERNEL_API_ABI 12
 
 // Pin function numbers, which are the SDK's and are passed straight through.
 // Here so that a library needs no SDK header at all -- only this one.
@@ -462,6 +465,12 @@ typedef struct {
     int32_t     (*pin_claim)(uint32_t pin, const char *who);
     int32_t     (*pin_release)(uint32_t pin);
     const char *(*pin_owner)(uint32_t pin);
+
+    // --- version 12 --------------------------------------------------------
+
+    // Sectors that follow each other, in one go. A card takes hardly longer over
+    // thirty of them than over one, so whatever has them together should say so.
+    bool   (*sd_write_blocks)(uint32_t lba, const uint8_t *buf, uint32_t count);
 } ubiqos_kernel_api_t;
 
 // One table for every library, which is the simple thing and not the right one

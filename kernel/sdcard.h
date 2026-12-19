@@ -20,6 +20,10 @@ bool    ubiqos_sd_read_block(uint32_t lba, uint8_t *buf);
 // Write one 512-byte block. The card is polled until it releases the bus, so a
 // caller that gets true can issue the next command straight away.
 bool ubiqos_sd_write_block(uint32_t lba, const uint8_t *buf);
+
+// Several in a row, which a card takes hardly longer over than one. Any
+// alignment and any memory will do.
+bool ubiqos_sd_write_blocks(uint32_t lba, const uint8_t *buf, uint32_t count);
 // ubiqos_sd_present was here. GP33 is not connected on this board -- see the
 // note at SD_DETECT_PIN in modules/sdlib/sdlib.c.
 

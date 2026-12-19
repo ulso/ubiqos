@@ -13,9 +13,11 @@
 #include "hardware/pio.h"
 #include "hardware/gpio.h"
 #include "hardware/dma.h"
+#include "hardware/sync.h"
 #include "sd_card.pio.h"
 #include "crc7.h"
 #include "crc-itu-t.h"
+#include "sd_write_stream.h"
 #include "pico/binary_info.h"
 
 #define SD_CLK_SM 0u
@@ -837,11 +839,15 @@ static uint32_t *pio_cmd_buf;
 
 // The three above, in that order, out of memory the caller promises is SRAM.
 // Sizes are the ones the arrays had.
+//
+// LOCAL: and a write lays out all it says in the same memory, see write_stream.
 uint32_t sd_dma_buffer_words(void)
 {
-    return PICO_SD_MAX_BLOCK_COUNT * 2 +
-           (PICO_SD_MAX_BLOCK_COUNT + 1) * 4 +
-           PICO_SD_MAX_BLOCK_COUNT * 3;
+    const uint32_t reading = PICO_SD_MAX_BLOCK_COUNT * 2 +
+                             (PICO_SD_MAX_BLOCK_COUNT + 1) * 4 +
+                             PICO_SD_MAX_BLOCK_COUNT * 3;
+    const uint32_t writing = SD_WRITE_PIECE * SD_STREAM_WORDS + 1 + SD_WRITE_PIECE;
+    return reading > writing ? reading : writing;
 }
 
 void sd_set_dma_buffers(uint32_t *sram)
@@ -1014,33 +1020,7 @@ bool sd_scatter_read_complete(int *status) {
     return rc;
 }
 
-static void __time_critical_func(start_chain_dma_write)(uint sm, uint32_t *buf) {
-    dma_channel_config c = dma_get_channel_config(sd_data_dma_channel);
-    channel_config_set_chain_to(&c, sd_chain_dma_channel);
-    channel_config_set_irq_quiet(&c, true);
-    dma_channel_set_config(sd_data_dma_channel, &c, false);
-
-    c = dma_channel_get_default_config(sd_chain_dma_channel);
-    channel_config_set_read_increment(&c, true);
-    channel_config_set_write_increment(&c, true);
-    channel_config_set_ring(&c, 1, 4);  // wrap the write at 16 bytes
-    dma_channel_configure(
-            sd_chain_dma_channel,
-            &c,
-            &dma_channel_hw_addr(sd_data_dma_channel)->read_addr,  // ch DMA config (target "ring" buffer size 16) - this is (read_addr, write_addr, transfer_count, ctrl),                    // dest
-            buf,        // src
-            4, // send 4 words to ctrl block of data chain per transfer
-            false
-    );
-    gpio_set_mask(1);
-    dma_channel_start(sd_chain_dma_channel);
-    gpio_clr_mask(1);
-}
-
-static __unused uint8_t flapulent[1024];
-static __unused uint32_t flap_count;
 uint32_t zeroes;
-uint32_t start_bit = 0xfffffffe;
 
 static uint32_t dma_ctrl_for(enum dma_channel_transfer_size size, bool src_incr, bool dst_incr, uint dreq,
                                     uint chain_to, bool ring_sel, uint ring_size, bool enable) {
@@ -1054,187 +1034,121 @@ static uint32_t dma_ctrl_for(enum dma_channel_transfer_size size, bool src_incr,
     channel_config_set_enable(&c, enable);
     return c.ctrl;
 }
-//#define CRC_FIRST
-// note caller must make space for CRC (2 word) in 4 bit mode
-// LOCAL: park the data state machine, rather than assert that it is parked.
+// LOCAL: upstream's way of writing was here, and this replaces it. What it did
+// wrong is in LOCAL-CHANGES.md; what the card is sent is in sd_write_stream.h.
 //
-// The write path asserts twice that the machine sits at waiting_for_cmd with an
-// empty TX FIFO -- and this is built with -DNDEBUG, so both asserts compile to
-// nothing and the code proceeds regardless. It was not parked. The board said
-// "stuck 1 @ 12", and 12 is inside the receive loop: receive_bits is 9 and
-// wrap_for_4bit_receive is 14. A machine sitting in receive cannot drain the
-// words a write pushes at it, so the TX FIFO never empties and the wait that
-// noticed was the one that printed.
-//
-// What leaves it there is the read before it, and every write is preceded by
-// reads because the filesystem looks the file up first. So the assumption was
-// wrong in the one case that always happens.
-static int dat_sm_park(void) {
-    if (sd_pio->sm[SD_DAT_SM].addr == sd_cmd_or_dat_offset_no_arg_state_waiting_for_cmd
-        && pio_sm_is_tx_fifo_empty(sd_pio, SD_DAT_SM)) {
-        return SD_OK;
-    }
+// The data state machine, put where it waits for a command, whatever it was
+// doing. A card that never lets go of the line leaves it in the middle of a
+// sector, and a read that went wrong leaves it receiving.
+static void dat_sm_park(void) {
     pio_sm_set_enabled(sd_pio, SD_DAT_SM, false);
     pio_sm_clear_fifos(sd_pio, SD_DAT_SM);
-    pio_sm_exec(sd_pio, SD_DAT_SM,
-                pio_encode_jmp(sd_cmd_or_dat_offset_no_arg_state_waiting_for_cmd));
+    pio_sm_restart(sd_pio, SD_DAT_SM);
+    pio_sm_exec(sd_pio, SD_DAT_SM, pio_encode_jmp(sd_cmd_or_dat_offset_no_arg_state_waiting_for_cmd));
     pio_sm_set_enabled(sd_pio, SD_DAT_SM, true);
+}
+
+// Out of the DMA's buffers, which a read and a write do not use at once.
+static inline uint32_t *write_stream(void)  { return crcs; }
+static inline uint32_t *write_answers(void) { return crcs + SD_WRITE_PIECE * SD_STREAM_WORDS + 1; }
+
+// A few sectors to a card that has been told to expect them.
+static int write_piece(const uint8_t *data, uint n, uint *taken)
+{
+    uint32_t *p = write_stream();
+    for (uint i = 0; i < n; i++) p = sd_stream_sector(p, data + i * 512u);
+    p = sd_stream_end(p);
+    __dmb();                             // all of it in memory before the DMA looks
+
+    dma_channel_config c = dma_channel_get_default_config(sd_pio_dma_channel);
+    channel_config_set_read_increment(&c, false);
+    channel_config_set_write_increment(&c, true);
+    channel_config_set_dreq(&c, SD_DREQ_RX0 + SD_DAT_SM);
+    dma_channel_configure(sd_pio_dma_channel, &c, write_answers(), &sd_pio->rxf[SD_DAT_SM], n, true);
+
+    c = dma_channel_get_default_config(sd_data_dma_channel);
+    channel_config_set_dreq(&c, SD_DREQ_TX0 + SD_DAT_SM);
+    dma_channel_configure(sd_data_dma_channel, &c, &sd_pio->txf[SD_DAT_SM], write_stream(),
+                          (uint)(p - write_stream()), true);
+
+    // The card may be busy for a long time after any sector, so after the
+    // first half millisecond somebody else has the processor meanwhile.
+    const uint64_t since = time_us_64();
+    while (dma_channel_is_busy(sd_pio_dma_channel) || dma_channel_is_busy(sd_data_dma_channel) ||
+           !pio_sm_is_tx_fifo_empty(sd_pio, SD_DAT_SM) ||
+           sd_pio->sm[SD_DAT_SM].addr != sd_cmd_or_dat_offset_no_arg_state_waiting_for_cmd) {
+        const uint64_t waited = time_us_64() - since;
+        if (waited > SD_DMA_WAIT_US) {
+            sd_note_stuck("the card to take a write", SD_DAT_SM, (int)sd_pio->sm[SD_DAT_SM].addr);
+            dma_channel_abort(sd_data_dma_channel);
+            dma_channel_abort(sd_pio_dma_channel);
+            dat_sm_park();
+            return SD_ERR_STUCK;
+        }
+        if (waited > 500) sleep_ms(1);
+    }
+
+    __dmb();
+    for (*taken = 0; *taken < n; ++*taken) {
+        const uint32_t answer = sd_stream_answer(((volatile uint32_t *)write_answers())[*taken]);
+        if (answer != SD_ANSWER_TAKEN) return answer == SD_ANSWER_BAD_CRC ? SD_ERR_CRC : SD_ERR_BAD_RESPONSE;
+    }
     return SD_OK;
 }
 
-int sd_writeblocks_async(const uint32_t *data, uint32_t sector_num, uint sector_count)
+// The card's own word for a write, once it has finished: it is asked until it is
+// back where it takes commands, and anything it says went wrong is believed.
+static int write_settled(uint32_t ms)
 {
-    uint32_t response_buffer[5];
-    dat_sm_park();       // LOCAL: see above
-
-#ifdef CRC_FIRST
-    // lets crc the first sector
-    dma_channel_config c = dma_channel_get_default_config(sd_data_dma_channel);
-    if (true)
-    {
-        channel_config_set_bswap(&c, true);
-        dma_sniffer_enable(sd_data_dma_channel, DMA_SNIFF_CTRL_CALC_VALUE_CRC16, true);
-        dma_sniffer_set_byte_swap_enabled(true);
-    } else {
-        dma_sniffer_enable(sd_data_dma_channel, DMA_SNIFF_CTRL_CALC_VALUE_CRC16, true);
+    uint32_t response[5];
+    for (uint32_t i = 0; i <= ms; i++) {
+        const int rc = sd_command(sd_make_command(13, rca_high, rca_low, 0, 0), response, 6);
+        if (rc) return rc;
+        fixup_cmd_response_48(response);
+        const uint8_t *b = (const uint8_t *)response;
+        if (b[1] & 0x04u || b[2] & 0x38u) return SD_ERR_BAD_RESPONSE;     // protected, or failed inside
+        if ((b[3] & 1u) && (b[3] >> 1u & 0xfu) == 4u) return SD_OK;       // ready, and in "tran"
+        sleep_ms(1);
     }
-    channel_config_set_read_increment(&c, true);
-    channel_config_set_write_increment(&c, false);
-    channel_config_set_dreq(&c, DREQ_FORCE);
-    dma_channel_configure(
-            sd_data_dma_channel,
-            &c,
-            flapulent,                  // dest
-            data,        // src
-            128,
-            false
-    );
-    hw_set_bits(&dma_hw->ch[sd_data_dma_channel].al1_ctrl, DMA_CH0_CTRL_TRIG_BSWAP_BITS);
-    dma_hw->sniff_data = 0;
-    dma_channel_start(sd_data_dma_channel);
-    dma_channel_wait_for_finish_blocking(sd_data_dma_channel);
-    printf("Sniff raw %08x, word %04x\n", (uint)dma_hw->sniff_data, __bswap16(dma_hw->sniff_data));
-    // todo we need to be able to reset the sniff data correctly
-    crcs[0] = __bswap16(dma_hw->sniff_data);
-#endif
-
-    uint32_t *buf = pio_cmd_buf;
-    for(int i=0; i < sector_count; i++)
-    {
-        // we send an extra word even though the CRC is only 16 bits to make life easy... the receiver doesn't care
-        // todo that would need to work anyway for inline CRC (which can't include a pio_cmd)
-        *buf++ = sd_pio_cmd(sd_cmd_or_dat_offset_state_send_bits, 512 * 8 + 32 + 32 - 1);
-    }
-    *buf++ = sd_pio_cmd(sd_cmd_or_dat_offset_state_inline_instruction, pio_encode_jmp(sd_cmd_or_dat_offset_no_arg_state_wait_high));
-
-    if (sector_count > (PICO_SD_MAX_BLOCK_COUNT - 1) / 4) {
-        panic("too many blocks for now");
-    }
-
-    assert(pio_sm_is_tx_fifo_empty(sd_pio, SD_DAT_SM));
-
-    uint32_t *p = ctrl_words;
-//#define SEND_TO_BUFFER
-#ifdef SEND_TO_BUFFER
-    uint32_t *output_buffer = flapulent;
-    uint32_t offset = 0;
-    #define build_transfer(src, words, size, flags) \
-        *p++ = (uintptr_t)(src); \
-        *p++ = output_buffer + offset; \
-        *p++ = words; \
-        offset += words; \
-        *p++ = dma_ctrl_for(size, true, true, DREQ_FORCE, sd_chain_dma_channel, 0, 0, true) | (flags);
-#else
-#define build_transfer(src, words, size, flags) \
-        *p++ = (uintptr_t)(src); \
-        *p++ = (uintptr_t)(&sd_pio->txf[SD_DAT_SM]); \
-        *p++ = words; \
-        *p++ = dma_ctrl_for(size, true, false, SD_DREQ_TX0 + SD_DAT_SM, sd_chain_dma_channel, 0, 0, true) | (flags);
-
-#endif
-    for(int i=0;i<sector_count;i++) {
-        // first cb - zero out sniff data
-#ifndef CRC_FIRST
-        *p++ = (uintptr_t)&zeroes;
-        *p++ = (uintptr_t)(&dma_hw->sniff_data);
-        *p++ = 1;
-        *p++ = dma_ctrl_for(DMA_SIZE_32, false, false, DREQ_FORCE, sd_chain_dma_channel, 0, 0, true);
-#endif
-        // second cb - send bits command
-        build_transfer(pio_cmd_buf + i, 1, DMA_SIZE_32, 0);
-        build_transfer(&start_bit, 1, DMA_SIZE_32, 0);
-        // third cb - 128 words of sector data
-        build_transfer(data + i * 128, 128, DMA_SIZE_32, DMA_CH0_CTRL_TRIG_BSWAP_BITS | DMA_CH0_CTRL_TRIG_SNIFF_EN_BITS);
-//        // fourth cb - transfer sniff
-#ifdef CRC_FIRST
-        build_transfer( crcs, 1, DMA_SIZE_32, DMA_CH0_CTRL_TRIG_BSWAP_BITS);
-#else
-        // note offset of 2, since we bswap the data
-        build_transfer( (uintptr_t)&dma_hw->sniff_data, 1, DMA_SIZE_16, 0);//DMA_CH0_CTRL_TRIG_BSWAP_BITS);
-#endif
-    }
-    // final cb - return to wait state
-    build_transfer(pio_cmd_buf + sector_count, 1, DMA_SIZE_32, 0);
-#ifdef SEND_TO_BUFFER
-    flap_count = offset;
-#endif
-    *p++ = 0;
-    *p++ = 0;
-
-    SD_WAIT_OR_RETURN_STUCK(
-            sd_pio->sm[SD_DAT_SM].addr != sd_cmd_or_dat_offset_no_arg_state_waiting_for_cmd,
-            "the data state machine to come back for a command");
-    // LOCAL: these two were asserts, which -DNDEBUG deletes. Parking makes the
-    // thing they asserted true instead of taking it on trust.
-    dat_sm_park();
-    pio_sm_put(sd_pio, SD_DAT_SM, sd_pio_cmd(sd_cmd_or_dat_offset_state_inline_instruction, pio_encode_jmp(sd_cmd_or_dat_offset_no_arg_state_wait_high)));
-    SD_WAIT_OR_RETURN_STUCK(
-            sd_pio->sm[SD_DAT_SM].addr != sd_cmd_or_dat_offset_no_arg_state_waiting_for_cmd,
-            "the data state machine after the wait-high jump");
-
-    assert(sector_count);
-    int rc = sd_set_wide_bus(false); // use 1 bit writes for now
-    if (rc) return rc;
-
-    if (sector_count == 1) {
-        rc = sd_command(sd_make_command(24, sector_num >> 24, (sector_num >> 16) & 0xff, (sector_num >> 8) & 0xff, sector_num & 0xffu), response_buffer, 6);
-    } else
-    {
-        // todo this is only writing the first sector on SanDisk EDGE 16G right now - probably need a delay between sectors... works fine on a SAMSUNG EVO 32G
-
-        // todo can we expect support for 23?
-        rc = sd_command(sd_make_command(23, sector_count >> 24, sector_count >> 16, sector_count >> 8, sector_count & 0xffu),
-                        response_buffer, 6);
-        if (!rc) rc = sd_command(sd_make_command(25, sector_num >> 24, sector_num >> 16, sector_num >> 8, sector_num & 0xffu), response_buffer, 6);
-    }
-    read_status(false);          // LOCAL CHANGE: wait for ready, quietly
-    if (!rc)
-    {
-        pio_sm_set_enabled(sd_pio, SD_DAT_SM, false);
-        dma_sniffer_enable(sd_data_dma_channel, DMA_SNIFF_CTRL_CALC_VALUE_CRC16, true);
-        dma_sniffer_set_byte_swap_enabled(true);
-        start_chain_dma_write(SD_DAT_SM, ctrl_words);
-        pio_sm_set_enabled(sd_pio, SD_DAT_SM, true);
-        // LOCAL CHANGE: a DMA trace was printed here on every sector written.
-    }
-    return rc;
+    return SD_ERR_STUCK;
 }
 
-bool sd_write_complete(int *status) {
-    // LOCAL CHANGE: this is a poll, called from a spin loop until the write
-    // lands, and it printed a line of DMA state every time round. At 115200
-    // baud one line costs about two milliseconds of UART, so the loop spent all
-    // its time narrating rather than waiting, and the console ring took the
-    // rest. The trace is gone.
-    // this is a bit half arsed atm
-    bool rc;
-    if (dma_channel_is_busy(sd_chain_dma_channel) || dma_channel_is_busy(sd_data_dma_channel)) rc = false;
-    else rc = sd_pio->sm[SD_DAT_SM].addr == sd_cmd_or_dat_offset_no_arg_state_waiting_for_cmd;
-    if (rc) {
-        read_status(false);      // LOCAL CHANGE: wait for ready, quietly
+// Sectors in a row, in one command however many they are. `address` is as the
+// card wants it, see sd_is_high_capacity. The count of those the card said it
+// took comes back whatever else does, so that a caller can go on from there. The
+// bus has to be one bit wide, which is the caller's to see to: see
+// sd_set_wide_bus.
+int sd_write_sectors(const uint8_t *data, uint32_t address, uint count, uint *taken)
+{
+    uint32_t response[5];
+    *taken = 0;
+    if (!count) return SD_OK;
+    if (sd_bus_dead()) return SD_ERR_STUCK;
+    if (bus_width != bw_narrow) return SD_ERR_BAD_PARAM;
+
+    dat_sm_park();
+    // Reading four bits wide leaves the state machine wrapping into that loop.
+    pio_sm_set_wrap(sd_pio, SD_DAT_SM, sd_cmd_or_dat_wrap_target, sd_cmd_or_dat_wrap);
+
+    const uint cmd = count == 1 ? 24 : 25;
+    int rc = sd_command(sd_make_command((uint8_t)cmd, (uint8_t)(address >> 24u), (uint8_t)(address >> 16u),
+                                        (uint8_t)(address >> 8u), (uint8_t)address), response, 6);
+    while (!rc && *taken < count) {
+        uint n = count - *taken, some = 0;
+        if (n > SD_WRITE_PIECE) n = SD_WRITE_PIECE;
+        rc = write_piece(data + *taken * 512u, n, &some);
+        *taken += some;
     }
-    if (status) *status = SD_OK;
-    return rc;
+    if (sd_bus_dead()) return SD_ERR_STUCK;
+
+    // Nobody has said how many sectors would come, so the card is told when there
+    // are no more; a count beforehand is CMD23, which a card need not know.
+    if (cmd == 25) {
+        const int stopped = sd_command(sd_make_command(12, 0, 0, 0, 0), response, 6);
+        if (!rc) rc = stopped;
+    }
+    const int settled = write_settled(1000);
+    return rc ? rc : settled;
 }
 
 #if 1
