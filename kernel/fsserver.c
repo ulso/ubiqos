@@ -425,6 +425,7 @@ static int32_t handle(int32_t from, const ubiqos_msg_t *m) {
         bool force     = (what == 2);
         if (give_away) {
             if (!card_mounted) return -1;
+            ubiqos_fat_settle(true);
             if (!ubiqos_msc_hand_over()) return -1;
             ubiqos_vfs_remove("sd");
             card_mounted = false;
@@ -753,6 +754,8 @@ static bool card_bring_up(bool try_sdio) {
     // an eject is a courtesy the host may or may not extend, and this cannot be
     // built on it.
 
+    if (card_mounted) ubiqos_fat_settle(true);     // a mount begins by forgetting
+
     // What the detect pin says, reported and not acted on. See the note on
     // ubiqos_sd_present: with a card in the slot it reads as empty, so gating
     // the mount on it stopped the machine mounting a card that was there.
@@ -1000,7 +1003,14 @@ static void fs_thread(void) {
 
     for (;;) {
         ubiqos_msg_t m;
-        int32_t from = ubiqos_receive(&m);
+        // With something left to tell the card about a file that grows, the
+        // first quiet moment is when to tell it.
+        int32_t from = ubiqos_receive_tmo(&m, ubiqos_fat_settle(false) ? 250 : UBIQOS_TIMEOUT_FOREVER);
+        if (from == UBIQOS_RECV_TIMEOUT) {
+            ubiqos_fat_settle(true);
+            drop_card_if_dead();
+            continue;
+        }
         if (from < 0) continue;              // -2 would mean an unanswered one
         ubiqos_reply(handle(from, &m));
     }

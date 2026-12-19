@@ -29,11 +29,13 @@ static bool sd_write_run(uint32_t lba, const uint8_t *b, uint32_t n) {
     for (uint32_t i = 0; i < n; i++) { if (i) commands--; if (!sd_write(lba + i, b + i * 512)) return false; }
     return n != 0;
 }
+static uint64_t clock_us;
+static uint64_t time_us(void) { return clock_us += 7; }
 static void print(const char *s) { fputs(s, stderr); }
 static void print_u32(uint32_t v) { fprintf(stderr, "%u", v); }
 static const ubiqos_kernel_api_t api = {
     .abi = UBIQOS_KERNEL_API_ABI, .print = print, .print_u32 = print_u32,
-    .sd_read_block = sd_read, .sd_write_block = sd_write, .sd_write_blocks = sd_write_run,
+    .sd_read_block = sd_read, .sd_write_block = sd_write, .sd_write_blocks = sd_write_run, .time_us = time_us,
 };
 
 #define FILES 60
@@ -77,11 +79,12 @@ static void one(void) {
     const int i = (int)r(FILES), d = (int)r(DIRS);
     static uint8_t b[40000];
     const uint32_t what = r(12);
+    // Nothing to remove or rename, so nothing is done, and what was owed stays so.
+    if (what < 2 && !f[i].there) { doing = "write"; return; }
     doing = what == 0 ? "remove" : what == 1 ? "rename" : what == 2 ? "mkdir or rmdir" : f[i].there ? "write" : "create";
     switch (what) {
-    case 0: if (f[i].there) { if (!ubiqos_fat_remove(f[i].path)) die("remove", f[i].path); f[i].there = false; } return;
+    case 0: if (!ubiqos_fat_remove(f[i].path)) die("remove", f[i].path); f[i].there = false; return;
     case 1: {
-        if (!f[i].there) return;
         char old[64];
         strcpy(old, f[i].path);
         name(i);
@@ -118,7 +121,17 @@ static void one(void) {
     if (at + n > f[i].n) f[i].n = at + n;
 }
 
+// An older fat32lib has told the card everything already.
+static bool settled(void) {
+#ifdef SETTLES
+    return ubiqos_fat_settle(true);
+#else
+    return false;
+#endif
+}
+
 static void count(const char *what) {
+    settled();
     static unsigned long w, c;
     printf("%6lu sector writes in %5lu commands  %s\n", writes - w, commands - c, what);
     w = writes; c = commands;
@@ -134,7 +147,11 @@ int main(int argc, char **argv) {
         count("a megabyte, 16 kB at a time");
         ubiqos_fat_remove("/speed"); count("removing it");
         for (uint32_t at = 0; at < 65536; at += 512) ubiqos_fat_write_at("/speed", at, big, 512);
-        count("64 kB, 512 bytes at a time"); ubiqos_fat_remove("/speed");
+        count("64 kB, 512 bytes at a time"); ubiqos_fat_remove("/speed"); count("removing it");
+        for (uint32_t at = 0; at < 1u << 20; at += 4096) ubiqos_fat_write_at("/from", at, big, 4096);
+        count("a megabyte, 4 kB at a time"); unsigned long had = reads;
+        for (uint32_t at = 0; at < 1u << 20; at += 4096) { ubiqos_fat_read_at("/from", at, big, 4096); ubiqos_fat_write_at("/to", at, big, 4096); }
+        count("copying it, 4 kB at a time"); printf("%6lu sector reads for that\n", reads - had);
         return 0;
     }
     srandom((unsigned)atoi(argv[2]));
@@ -144,10 +161,17 @@ int main(int argc, char **argv) {
     for (int k = 0; k < ops; k++) {
         one();
 #ifdef WRITES_LATER
-        if (fat_dirty) die("the FAT was left unwritten", "");
+        // While a file grows the card may be behind, and never for anything else.
+        // Now and then the file server has a quiet moment, or the time is up.
+        if (fat_dirty && strcmp(doing, "write") && strcmp(doing, "create")) die("the FAT was left unwritten", doing);
+        if (!r(5)) clock_us += 3000000;
+        if (!r(4) && settled()) die("something still owed", "");
 #endif
-        if (k % 64 == 0) check_file((int)r(FILES));
+        if (k % 16 == 0) check_file((int)r(FILES));
+        // What has been settled is on the card, and not only remembered.
+        if (k % 64 == 0) { settled(); ubiqos_fat_mount(); for (int i = 0; i < 4; i++) check_file((int)r(FILES)); }
     }
+    settled();
     ubiqos_fat_mount();                                  // nothing remembered
     for (int i = 0; i < FILES; i++) check_file(i);
     // What macOS should find, for run.sh to compare.

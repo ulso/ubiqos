@@ -17,4 +17,9 @@ bool     ubiqos_fat_extent(uint32_t *first_block, uint32_t *block_count);
 int32_t  ubiqos_fat_stat(const char *path, uint32_t *size_out);
 const ubiqos_fsops_t *ubiqos_fat_ops_ptr(void);
 
+// While a file grows, its length and the FAT behind it are told to the card a
+// little later than its data. This tells it now, or if it has waited two seconds,
+// and says whether anything is still untold. Before the card goes to anybody else.
+bool     ubiqos_fat_settle(bool now);
+
 #endif

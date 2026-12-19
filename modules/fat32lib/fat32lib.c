@@ -33,6 +33,7 @@ bool     ubiqos_fat_mkdir(const char *path);
 bool     ubiqos_fat_rmdir(const char *path);
 int32_t  ubiqos_fat_stat(const char *path, uint32_t *size_out);
 bool     ubiqos_fat_name_to_83(const char *user, char *out_11);
+bool     ubiqos_fat_settle(bool now);
 extern const ubiqos_fsops_t ubiqos_fat_ops;
 
 
@@ -72,13 +73,47 @@ static uint32_t fatbuf_lba = UINT32_MAX;
 // same two. The Fruit Jam's card takes 100 ms for each, so with its 4 kB
 // clusters a file was written at 9 kB/s, whatever wrote it, and removing one of
 // a megabyte meant five hundred such writes. Now an entry changes fatbuf, and
-// the card is told when another sector is wanted or the operation ends.
+// the card is told when another sector is wanted or the operation ends -- or,
+// while a file grows, a little later still: see `file` below.
 //
 // WHAT MAKES THAT SAFE is that fat_flush is called before any directory entry is
 // written that counts on it. The order on the card is as it was: data, then the
 // FAT, then the name or the length. The power going in between leaves clusters
 // that belong to nobody, and never a file that claims what it has not got.
 static bool fat_dirty, fat_failed;
+
+// A second one for following files that are only read, so that copying one file
+// to another does not have the two FAT sectors chase each other out of fatbuf,
+// each time at the price of writing it. fatbuf is asked first: it may know better
+// than the card.
+static uint8_t walkbuf[512] __attribute__((aligned(4)));
+static uint32_t walk_lba = UINT32_MAX;
+
+// The file being written, so that what comes next for it needs no looking up, and
+// what the card has not been told about it: its length and the FAT behind that.
+//
+// Measured on the Fruit Jam, 19 Dec 2026: 14 kB put over what a file already has
+// costs the card 25 ms, and 14 kB that make it longer 225, because of two sectors
+// of FAT. It is the same 200 for 4 kB. So those two wait, and the length in the
+// directory with them, since it may not be there before them: until OWED_BYTES
+// have been written, or OWED_US has gone, or the file server has nothing to do, or
+// anything at all asks about anything but this file's next bytes.
+//
+// What it costs is that a file can be without its last moments when the power
+// goes. It is then as long as it was, and whole that far, as it was before.
+#define OWED_BYTES (256u * 1024u)
+#define OWED_US    2000000u
+static struct {
+    bool     on;                    // the rest is true
+    bool     owed;                  // the card does not know first and size yet
+    char     path[128];             // the file server's own limit
+    uint32_t lba, off;              // its directory entry
+    uint32_t first, size;
+    uint32_t index, cluster;        // a link of the chain, and which it is
+    uint32_t bytes;                 // written since the card was told
+    uint64_t since;
+} file;
+static bool settle(void);                  // see with the writing, below
 
 // Where the search for a free cluster starts: just after the last one found.
 // It used to start at cluster 2 every time, which made giving a file its
@@ -94,7 +129,9 @@ void ubiqos_fat_forget_read_cache(void);   // defined with the cache, below
 
 bool ubiqos_fat_mount(void) {
     fatbuf_lba = UINT32_MAX;
+    walk_lba = UINT32_MAX;
     fat_dirty = fat_failed = false;
+    file.on = file.owed = false;           // and not written either: it may be another card
     alloc_hint = 2;
     ubiqos_fat_forget_read_cache();
     mounted = false;
@@ -166,11 +203,18 @@ static uint32_t cluster_to_lba(uint32_t cluster) {
     return data_start_lba + (cluster - 2) * sectors_per_cluster;
 }
 
-// The next cluster in the chain, or >= 0x0ffffff8 when the file ends. Through
-// fatbuf like everything else that asks the FAT: it may know better than the
-// card, and following a file no longer reads the same sector for every cluster.
-static uint32_t fat_get(uint32_t cluster);
-static uint32_t fat_next_cluster(uint32_t cluster) { return fat_get(cluster); }
+// The next cluster in the chain, or >= 0x0ffffff8 when the file ends. For those
+// who only read; see walkbuf.
+static uint32_t fat_next_cluster(uint32_t cluster) {
+    const uint32_t offset = cluster * 4, lba = fat_start_lba + offset / 512;
+    if (lba == fatbuf_lba) return rd32(&fatbuf[offset % 512]) & 0x0fffffff;
+    if (lba != walk_lba) {
+        walk_lba = UINT32_MAX;
+        if (!K->sd_read_block(lba, walkbuf)) return 0x0fffffff;
+        walk_lba = lba;
+    }
+    return rd32(&walkbuf[offset % 512]) & 0x0fffffff;
+}
 
 // Compare a directory name, which is stored as eleven characters with no dot,
 // right-padded with spaces: "SH      MOD".
@@ -374,7 +418,7 @@ static bool resolve_parent(const char *path, uint32_t *dir_out, char *leaf_83,
 }
 
 int32_t ubiqos_fat_read_file(const char *name_83, uint8_t *buf, uint32_t max_len) {
-    if (!mounted) return -1;
+    if (!mounted || !settle()) return -1;
 
     uint32_t file_cluster = 0, file_size = 0;
     if (!find_entry(root_cluster, name_83, 0, &file_cluster, &file_size, 0)) return -1;
@@ -437,6 +481,7 @@ bool ubiqos_fat_find_nth(const char *ext_3, uint32_t index, char *name_out) {
 int32_t ubiqos_fat_stat(const char *path, uint32_t *size_out) {
     if (!mounted) return -1;
     if (size_out) *size_out = 0;
+    if (!settle()) return -1;
 
     // The volume's own root has no directory entry to look up. It exists.
     const char *p = path ? path : "";
@@ -492,6 +537,7 @@ int32_t ubiqos_fat_read_at(const char *path, uint32_t offset, uint8_t *buf, uint
     if (!mounted) return -1;
 
     if (!ra_valid || !same_path(path, ra_path)) {
+        if (!settle()) return -1;                        // it may be that very file
         uint32_t dir = 0; char name_83[12], leaf[FAT_LFN_MAX + 1];
         if (!resolve_parent(path, &dir, name_83, leaf)) return -1;
 
@@ -543,7 +589,7 @@ int32_t ubiqos_fat_read_at(const char *path, uint32_t offset, uint8_t *buf, uint
 // what keeps macOS AppleDouble files off the listing.
 int32_t ubiqos_fat_stat_nth(const char *dirpath, uint32_t index,
                             char *name_out, uint32_t *size_out) {
-    if (!mounted) return -1;
+    if (!mounted || !settle()) return -1;
 
     uint32_t seen = 0, dir_cluster = 0;
     if (!resolve_dir(dirpath, &dir_cluster)) return -1;
@@ -650,6 +696,7 @@ static void wr32(uint8_t *p, uint32_t v) {
 static bool fat_flush(void) {
     if (!fat_dirty) return true;
     fat_dirty = false;
+    if (walk_lba == fatbuf_lba) walk_lba = UINT32_MAX;
     for (uint32_t f = 0; f < num_fats; f++) {
         if (!K->sd_write_block(fatbuf_lba + f * sectors_per_fat, fatbuf)) {
             // It says something the card may not, so it is no longer taken as
@@ -676,6 +723,39 @@ static bool fat_done(bool ok) {
     const bool flushed = fat_flush() && !fat_failed;
     fat_failed = false;
     return ok && flushed;
+}
+
+// Tell the card what it is owed about the file being written. This uses `sector`,
+// so it comes first in whatever wants it.
+static bool settle(void) {
+    if (!file.owed) return fat_flush();
+    file.owed = false;
+    file.bytes = 0;
+    bool ok = fat_flush() && K->sd_read_block(file.lba, sector);
+    if (ok) {
+        uint8_t *e = &sector[file.off];
+        wr16(e + 20, (uint16_t)(file.first >> 16));
+        wr16(e + 26, (uint16_t)(file.first & 0xffff));
+        wr32(e + 28, file.size);
+        e[11] = 0x20;                                    // archive, an ordinary file
+        ok = K->sd_write_block(file.lba, sector);
+    }
+    if (!ok) file.on = false;
+    return ok;
+}
+
+// And then forget it, before anything that may move it.
+static bool let_go(void) {
+    const bool ok = settle();
+    file.on = false;
+    return ok;
+}
+
+// For the file server: at once, or only if it has waited long enough. Says
+// whether something is still owed, and so whether to come back.
+bool ubiqos_fat_settle(bool now) {
+    if (now || (file.owed && K->time_us() - file.since > OWED_US)) settle();
+    return file.owed || fat_dirty;
 }
 
 static uint32_t fat_get(uint32_t cluster) {
@@ -1038,7 +1118,7 @@ static bool remove_file(const char *path) {
     return true;
 }
 
-bool ubiqos_fat_remove(const char *path) { return fat_done(remove_file(path)); }
+bool ubiqos_fat_remove(const char *path) { return let_go() && fat_done(remove_file(path)); }
 
 // Give a file another name, which on FAT is an edit of two directory entries
 // and touches no data at all: the name lives in the entry and the contents live
@@ -1107,7 +1187,7 @@ static bool rename_entry(const char *from, const char *to) {
     return dir_erase_run(src_dir, first, last);
 }
 
-bool ubiqos_fat_rename(const char *from, const char *to) { return fat_done(rename_entry(from, to)); }
+bool ubiqos_fat_rename(const char *from, const char *to) { return let_go() && fat_done(rename_entry(from, to)); }
 
 // The next cluster of a file being written, which is a new one where it ends.
 static bool next_or_new(uint32_t *cluster) {
@@ -1125,22 +1205,32 @@ static bool next_or_new(uint32_t *cluster) {
 // stack, so a utility streams rather than holding a file in memory.
 static int32_t write_file(const char *path, uint32_t offset,
                           const uint8_t *buf, uint32_t len) {
-    ubiqos_fat_forget_read_cache();
     if (!mounted) return -1;
 
-    uint32_t dir = 0; char name_83[12], leaf[FAT_LFN_MAX + 1];
-    if (!resolve_parent(path, &dir, name_83, leaf)) return -1;
+    if (!file.on || !same_path(path, file.path)) {
+        if (!let_go()) return -1;
+        uint32_t dir = 0; char name_83[12], leaf[FAT_LFN_MAX + 1];
+        if (!resolve_parent(path, &dir, name_83, leaf)) return -1;
 
-    uint32_t lba, off, first_cluster, size;
-    if (dir_find(dir, name_83, leaf, &lba, &off, 0, 0)) {
-        if (sector[off + 11] & 0x10) return -1;         // a directory
-        first_cluster = ((uint32_t)rd16(&sector[off + 20]) << 16) | rd16(&sector[off + 26]);
-        size = rd32(&sector[off + 28]);
-    } else {
-        if (!dir_create(dir, name_83, leaf, &lba, &off)) return -1;
-        first_cluster = 0;
-        size = 0;
-        if (!fat_flush() || !K->sd_write_block(lba, sector)) return -1;
+        uint32_t lba, off;
+        if (dir_find(dir, name_83, leaf, &lba, &off, 0, 0)) {
+            if (sector[off + 11] & 0x10) return -1;         // a directory
+            file.first = ((uint32_t)rd16(&sector[off + 20]) << 16) | rd16(&sector[off + 26]);
+            file.size = rd32(&sector[off + 28]);
+        } else {
+            if (!dir_create(dir, name_83, leaf, &lba, &off)) return -1;
+            file.first = file.size = 0;
+            if (!fat_flush() || !K->sd_write_block(lba, sector)) return -1;
+        }
+        file.lba = lba;
+        file.off = off;
+        file.index = 0;
+        file.cluster = file.first;
+        file.bytes = 0;
+        uint32_t n = 0;
+        while (path[n] && n < sizeof(file.path) - 1) { file.path[n] = path[n]; n++; }
+        file.path[n] = 0;
+        file.on = true;
     }
 
     // Writing nothing is how an empty file is made: the entry above, no
@@ -1151,24 +1241,34 @@ static int32_t write_file(const char *path, uint32_t offset,
     if (!len) return 0;
 
     const uint32_t bytes_per_cluster = sectors_per_cluster * 512;
+    if (!file.owed) file.since = K->time_us();
 
-    if (!first_cluster) {
-        first_cluster = fat_alloc();
-        if (!first_cluster) return -1;
+    // What the reader remembers of this file is no longer so. Of another it is:
+    // nothing here moves one.
+    if (!ra_first || ra_first == file.first) ubiqos_fat_forget_read_cache();
+
+    if (!file.first) {
+        file.cluster = fat_alloc();
+        if (!file.cluster) return -1;
+        file.first = file.cluster;
+        file.index = 0;
+        file.owed = true;
     }
 
-    // Walk to the cluster holding `offset`, growing the chain where it ends.
-    uint32_t cluster = first_cluster;
-    for (uint32_t n = offset / bytes_per_cluster; n; n--)
-        if (!next_or_new(&cluster)) return -1;
+    // Walk to the cluster holding `offset`, growing the chain where it ends. On
+    // from where the last write was, or else from the start.
+    if (offset / bytes_per_cluster < file.index) { file.index = 0; file.cluster = file.first; }
+    for (; file.index < offset / bytes_per_cluster; file.index++)
+        if (!next_or_new(&file.cluster)) return -1;
 
     uint32_t s = offset % bytes_per_cluster / 512, skip = offset % 512, written = 0;
     while (written < len) {
         if (s == sectors_per_cluster) {
-            if (!next_or_new(&cluster)) return -1;
+            if (!next_or_new(&file.cluster)) return -1;
+            file.index++;
             s = 0;
         }
-        const uint32_t dlba = cluster_to_lba(cluster) + s++;
+        const uint32_t dlba = cluster_to_lba(file.cluster) + s++;
 
         // Read before write: a partial sector must keep the bytes around it.
         if (skip || len - written < 512) {
@@ -1180,15 +1280,15 @@ static int32_t write_file(const char *path, uint32_t offset,
         }
 
         // Whole ones have nothing to keep, and go from the caller's buffer, as
-        // many at a time as follow each other on the card. One command for each
-        // was most of the time a copy took.
+        // many at a time as follow each other on the card.
         uint32_t run = 1;
         while (len - written >= (run + 1) * 512) {
             if (s == sectors_per_cluster) {
-                const uint32_t was = cluster;
-                if (!next_or_new(&cluster)) return -1;
+                const uint32_t was = file.cluster;
+                if (!next_or_new(&file.cluster)) return -1;
+                file.index++;
                 s = 0;
-                if (cluster != was + 1) break;
+                if (file.cluster != was + 1) break;
             }
             run++;
             s++;
@@ -1197,22 +1297,28 @@ static int32_t write_file(const char *path, uint32_t offset,
         written += run * 512;
     }
 
-    // The directory entry is written last, so a file only ever claims bytes that
-    // are already on the card -- and clusters that are already its own.
-    if (!fat_flush()) return -1;
-    if (!K->sd_read_block(lba, sector)) return -1;
-    wr16(&sector[off + 20], (uint16_t)(first_cluster >> 16));
-    wr16(&sector[off + 26], (uint16_t)(first_cluster & 0xffff));
-    if (offset + len > size) wr32(&sector[off + 28], offset + len);
-    sector[off + 11] = 0x20;                             // archive, an ordinary file
-    if (!K->sd_write_block(lba, sector)) return -1;
-
+    // The length is the last thing the card is told, so a file only ever claims
+    // bytes that are already there -- and clusters that are already its own.
+    if (offset + len > file.size) {
+        file.size = offset + len;
+        file.owed = true;
+    }
+    file.bytes += len;
     return (int32_t)len;
 }
 
 int32_t ubiqos_fat_write_at(const char *path, uint32_t offset, const uint8_t *buf, uint32_t len) {
-    const int32_t n = write_file(path, offset, buf, len);
-    return fat_done(n >= 0) ? n : -1;
+    int32_t n = write_file(path, offset, buf, len);
+    if (n < 0 || file.bytes >= OWED_BYTES || strlen(path) >= sizeof(file.path)) {
+        // What went before this is good, and what the FAT was given for the rest
+        // belongs to the file, if not to its length.
+        if (!let_go()) n = -1;
+        return fat_done(n >= 0) ? n : -1;
+    }
+    ubiqos_fat_settle(false);
+    if (!fat_failed && file.on) return n;
+    fat_failed = file.on = file.owed = false;
+    return -1;
 }
 
 // Make a directory. A new cluster is zeroed, given its own "." and "..", and
@@ -1259,7 +1365,7 @@ static bool make_dir(const char *path) {
     return fat_flush() && K->sd_write_block(lba, sector);
 }
 
-bool ubiqos_fat_mkdir(const char *path) { return fat_done(make_dir(path)); }
+bool ubiqos_fat_mkdir(const char *path) { return let_go() && fat_done(make_dir(path)); }
 
 // Remove a directory, provided it is empty. "Empty" means nothing in it but its
 // own "." and "..", which every directory has and neither of which counts.
@@ -1309,7 +1415,7 @@ static bool remove_dir(const char *path) {
     return true;
 }
 
-bool ubiqos_fat_rmdir(const char *path) { return fat_done(remove_dir(path)); }
+bool ubiqos_fat_rmdir(const char *path) { return let_go() && fat_done(remove_dir(path)); }
 
 // Take the card again from the beginning. Mounting happens once at startup, so
 // a card swapped while the board is running is not seen -- and a swapped card
@@ -1364,12 +1470,13 @@ static bool fat_lib_init(const ubiqos_kernel_api_t *api)
 
 const ubiqos_lib_table_t ubiqos_lib = {
     .abi   = UBIQOS_LIB_ABI,
-    .count = 5,
+    .count = 6,
     .fn    = {
         (void*)fat_lib_init,          // 0: take the kernel's table
         (void*)ubiqos_fat_mount,      // 1: find the volume on the card
         (void*)&ubiqos_fat_ops,       // 2: the operations, for ubiqos_vfs_add
         (void*)ubiqos_fat_stat,       // 3: one named entry
         (void*)ubiqos_fat_extent,     // 4: where the volume sits, for usbmsc
+        (void*)ubiqos_fat_settle,     // 5: tell the card what it is owed
     },
 };

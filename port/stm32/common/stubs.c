@@ -75,6 +75,7 @@ void     ubiqos_sd_forget(void) { }
 bool     ubiqos_fat_mount(void) { return false; }
 int32_t  ubiqos_fat_stat(const char *path, uint32_t *size_out) { (void)path; (void)size_out; return -1; }
 const ubiqos_fsops_t *ubiqos_fat_ops_ptr(void) { return NULL; }
+bool     ubiqos_fat_settle(bool now) { (void)now; return false; }
 
 // --- The C library's heap: there is none ------------------------------------
 // mDNS formats with snprintf, and newlib's formatter can reach malloc -- not for

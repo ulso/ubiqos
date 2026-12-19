@@ -461,10 +461,11 @@ static void restore_wide_bus(void) {
 
 // Writing, any number of sectors that follow each other on the card.
 //
-// One command for all of them, because a card takes as long over one sector as
-// over many: 15 ms each on the Fruit Jam's when they were written one at a time,
-// 19 Dec 2026. It says of every sector whether it arrived whole, and one that did
-// not is sent again, with what came after it.
+// One command for all of them, because the card takes hardly longer over many
+// than over one: measured on the Fruit Jam's, 19 Dec 2026, 14 kB over what was
+// there cost it 25 ms, the directory entry with it. It says of every sector
+// whether it arrived whole, and one that did not is sent again, with what came
+// after it.
 //
 // The bus is put back to four bits only when the card has said that it is done.
 // The first write ever tried did it the other way round: a card that is still

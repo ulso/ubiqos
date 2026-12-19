@@ -2,7 +2,7 @@
 //
 // fat32 was 9.3 kB of kernel text that only mattered once somebody touched the
 // card. It is a LIBRARY module now -- modules/fat32lib/fat32lib.c -- and this
-// keeps the four names the rest of the kernel calls, so fsserver.c and usbmsc.c
+// keeps the names the rest of the kernel calls, so fsserver.c and usbmsc.c
 // do not know the difference.
 //
 // Linked on the first call, which is the mount. A board with no fat32lib in
@@ -16,7 +16,7 @@
 void ubiqos_print(const char *s);
 extern const ubiqos_kernel_api_t ubiqos_kernel_api;
 
-enum { FAT_INIT = 0, FAT_MOUNT = 1, FAT_OPS = 2, FAT_STAT = 3, FAT_EXTENT = 4 };
+enum { FAT_INIT = 0, FAT_MOUNT = 1, FAT_OPS = 2, FAT_STAT = 3, FAT_EXTENT = 4, FAT_SETTLE = 5 };
 
 static const ubiqos_lib_table_t *lib;
 
@@ -24,7 +24,7 @@ static bool ensure_linked(void)
 {
     if (lib) return true;
     lib = ubiqos_lib_link("fat32lib", 0);
-    if (!lib || lib->count <= FAT_EXTENT) { lib = 0; return false; }
+    if (!lib || lib->count <= FAT_SETTLE) { lib = 0; return false; }
 
     bool (*init)(const ubiqos_kernel_api_t *) =
         (bool (*)(const ubiqos_kernel_api_t *))lib->fn[FAT_INIT];
@@ -50,6 +50,12 @@ bool ubiqos_fat_extent(uint32_t *first_block, uint32_t *block_count)
 {
     if (!lib) return false;
     return ((bool (*)(uint32_t *, uint32_t *))lib->fn[FAT_EXTENT])(first_block, block_count);
+}
+
+bool ubiqos_fat_settle(bool now)
+{
+    if (!lib) return false;
+    return ((bool (*)(bool))lib->fn[FAT_SETTLE])(now);
 }
 
 // The operation table, which the file server hands to ubiqos_vfs_add. A pointer

@@ -10,6 +10,7 @@ cp "$R"/common/*.h "$O/common/" && cp "$SRC" "$O/modules/fat32lib/fat32lib.c" &&
 sed -i '' 's/^#error "UbiqOS does not know how.*/int32_t ubiqos_syscall(uint32_t id, uint32_t a, uint32_t b, uint32_t c);/' "$O/common/ubiqos_abi.h" || exit 1
 echo '#include <string.h>' > "$O/common/ubiqos_string.h"
 W=; grep -q fat_dirty "$O/modules/fat32lib/fat32lib.c" && W=-DWRITES_LATER    # an older one can be measured too
+grep -q ubiqos_fat_settle "$O/modules/fat32lib/fat32lib.c" && W="$W -DSETTLES"
 clang $W -g -O1 -w -fsanitize=address,undefined -fno-sanitize-recover=undefined "$O/tools/fat_host/fattest.c" -o "$O/fattest" || exit 1
 
 attach() { hdiutil attach -imagekey diskimage-class=CRawDiskImage "$@" 2> /dev/null | head -1 | awk '{print $1}'; }
@@ -49,16 +50,17 @@ print(f"ok    macOS finds the same {len(have)} files, and fsck nothing to say")
 PY
     hdiutil detach "$d" > /dev/null 2>&1
 }
-# The power going at some write. Three things may be left, all there by choice and
+# The power going at some write. Four things may be left, all there by choice and
 # explained in fat32lib.c: a file that was growing has its new clusters and still
-# its old length, one in the middle of being renamed has both names, and a long
-# name half written or half erased is fragments without a file. What may never be
+# its old length, or if it had none, or was being removed, they are nobody's; one in
+# the middle of being renamed has both names, and a long name half written or half
+# erased is fragments without a file. What may never be
 # left is a file that claims what is not its own, or not there.
 cut() {
     local i="$O/cut$1.img" doing; cp -c "$O/blank.img" "$i"
     doing=$("$O/fattest" "$i" 7 4000 "$1" 2> /dev/null); [ $? = 3 ] || { echo "FAIL  never got to write $1"; return 1; }
     sound "$i" | grep -v "files, .* free\|^Truncate\|^Remove\|^Reconnect\|^Drop" > "$i.fsck"
-    local says; says=$(grep -v "Invalid long filename\|too many clusters allocated" "$i.fsck")
+    local says; says=$(grep -v "Invalid long filename\|too many clusters allocated\|Found orphan cluster\|Found [0-9]* orphaned cluster" "$i.fsck")
     [ "$doing" = rename ] && says=$(echo "$says" | grep -v "starts with cross-linked cluster\|should at most be 0" | awk '{ if ($0 ~ /chain starting at/ && $(NF) == $(NF-5)) next; print }')
     if [ -n "$says" ]; then echo "FAIL  cut at write $1, in a $doing: $says"; return 1; fi
     echo "ok    cut at write $1, in a $doing: $(grep -c . "$i.fsck") remarks"
@@ -68,7 +70,7 @@ cut() {
 ran=0; bad=0; pids=()
 finish() { for p in "${pids[@]}"; do wait "$p" || bad=$((bad + 1)); done; pids=(); }
 for s in 1 2 3 4; do (worn $s && touch "$O/done$s") & pids+=($!); ran=$((ran + 1)); done; finish
-for c in 77 501 1777 2900 4242 5555 6801 7349 8123 9001 9777 10400 11011 12345 13579 14141 15013 16000; do
+for c in ${CUTS:-77 501 1777 2900 4242 5555 6801 7349 8123 9001 9777 10400 11011 12345 13579 14141 15013 16000}; do
     (cut $c && touch "$O/done$c") & pids+=($!); ran=$((ran + 1))
     [ ${#pids[@]} = 6 ] && finish
 done

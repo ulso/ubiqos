@@ -488,7 +488,10 @@ static void do_request(conn_t *c, uint8_t type, rd_t *r) {
             if (r->over || !tidy(a, an, from) || !tidy(b, bn, to)) status(c, id, FX_FAILURE);
             else status(c, id, do_rename(s, from, to, true));
         } else if (r_is(e, en, "fsync@openssh.com")) {
-            status(c, id, FX_OK);                // every write is on the card when answered
+            // Asking after any file has the card told all there is about this one.
+            uint32_t size;
+            ubiqos_fs_stat("/sd", &size);
+            status(c, id, FX_OK);
         } else {
             status(c, id, FX_OP_UNSUPPORTED);
         }
