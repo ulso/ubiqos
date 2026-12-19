@@ -11,6 +11,7 @@
 #include "../../common/ubiqos_abi.h"
 
 #include "mbedtls/gcm.h"
+#include "mbedtls/sha256.h"
 
 // --- WRITING AND READING THE WIRE'S TYPES -----------------------------------
 //
@@ -132,15 +133,16 @@ typedef struct {
     uint8_t  rx[RX_CAP];
     uint8_t  tx[TX_CAP];
 
-    // Both sides' KEXINIT and the client's version line are in the exchange
-    // hash, and so have to be kept -- but only until there are keys, and there
-    // is no channel until after that.
+    // The exchange hash covers both sides' version line and KEXINIT, the client's
+    // first, so it is begun as those arrive and only ours waits. What the client
+    // says may be long -- 2.7 kB from sshj, which names everything it can do --
+    // and need not be kept for it. All this is over when there are keys, and
+    // there is no channel until after that.
     union {
         struct {
-            uint32_t theirs_n, ours_n, version_n;
-            char     version[256];
-            uint8_t  ours[320];
-            uint8_t  theirs[2048];
+            mbedtls_sha256_context said;
+            uint32_t ours_n;
+            uint8_t  ours[384];
         } kex;
         uint8_t shellq[SHELL_QUEUE];
     } u;

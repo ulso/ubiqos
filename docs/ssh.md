@@ -60,6 +60,10 @@ decision.
 One of each, because a second choice is a second thing to get wrong and every
 OpenSSH client made this decade offers all four.
 
+Mountain Duck and Cyberduck offer them too, through a library called sshj. They
+want a MAC in common besides, so one is named, `hmac-sha2-256`; it is never used,
+since the cipher does that itself.
+
 **Not Ed25519**, which is what most people's keys are: mbedTLS has no Edwards
 curves at all, so neither the host key nor a client key can be one.
 

@@ -639,8 +639,11 @@ static void kexinit_payload(wr_t *w) {
     w_str(w, "ecdsa-sha2-nistp256");
     w_str(w, "aes256-gcm@openssh.com");      // client to server
     w_str(w, "aes256-gcm@openssh.com");      // server to client
-    w_str(w, "");                            // the MAC comes with the cipher
-    w_str(w, "");
+    // Never used: the authentication comes with the cipher. But an empty list here
+    // is something a client may find nothing in common with, and sshj does --
+    // Mountain Duck, Cyberduck -- where OpenSSH does not look.
+    w_str(w, "hmac-sha2-256");
+    w_str(w, "hmac-sha2-256");
     w_str(w, "none");
     w_str(w, "none");
     w_str(w, "");
@@ -752,14 +755,14 @@ static bool mlkem_key_ok(const uint8_t *pk) {
 }
 
 static void on_kexinit(conn_t *c, const uint8_t *p, uint32_t n) {
-    if (p[0] != MSG_KEXINIT || n > sizeof c->u.kex.theirs) {
+    if (p[0] != MSG_KEXINIT) {
         say("sshd: no KEXINIT from the client\r\n");
         c->gone = true;
         return;
     }
-    memcpy(c->u.kex.theirs, p, n);
-    c->u.kex.theirs_n = n;
-    if (!client_agrees(c, c->u.kex.theirs, n)) { disconnect(c, 3, "no algorithm in common"); return; }
+    if (!client_agrees(c, p, n)) { disconnect(c, 3, "no algorithm in common"); return; }
+    hash_string(&c->u.kex.said, p, n);
+    hash_string(&c->u.kex.said, c->u.kex.ours, c->u.kex.ours_n);
     enter(c, ST_ECDH);
 }
 
@@ -873,21 +876,16 @@ static bool exchange(conn_t *conn, const uint8_t *p, uint32_t n) {
         say_hex("K_S ", ks, kslen);
 
         // The exchange hash: everything both sides have said, in order, so
-        // that a man in the middle cannot have changed any of it.
+        // that a man in the middle cannot have changed any of it. The versions
+        // and the KEXINITs are in it already: take_version, on_kexinit.
         uint8_t h[32];
-        mbedtls_sha256_context c;
-        mbedtls_sha256_init(&c);
-        mbedtls_sha256_starts(&c, 0);
-        hash_string(&c, conn->u.kex.version, conn->u.kex.version_n);
-        hash_string(&c, VERSION, (uint32_t)strlen(VERSION));
-        hash_string(&c, conn->u.kex.theirs, conn->u.kex.theirs_n);
-        hash_string(&c, conn->u.kex.ours, conn->u.kex.ours_n);
-        hash_string(&c, ks, kslen);
-        hash_string(&c, qc, qclen);
-        hash_string(&c, qs, qslen);
-        mbedtls_sha256_update(&c, kmp, kw.n);
-        mbedtls_sha256_finish(&c, h);
-        mbedtls_sha256_free(&c);
+        mbedtls_sha256_context *c = &conn->u.kex.said;
+        hash_string(c, ks, kslen);
+        hash_string(c, qc, qclen);
+        hash_string(c, qs, qslen);
+        mbedtls_sha256_update(c, kmp, kw.n);
+        mbedtls_sha256_finish(c, h);
+        mbedtls_sha256_free(c);
 
         say_hex("H   ", h, 32);
         memcpy(conn->session_id, h, 32);
@@ -1449,27 +1447,30 @@ static void on_packet(conn_t *c, const uint8_t *p, uint32_t n) {
     }
 }
 
-// The client's version line, when all of it is here.
+// The client's version line, when all of it is here. The standard's 255, at most.
+#define VERSION_MAX 256u
 static bool take_version(conn_t *c) {
     const uint32_t have = c->rx_n - c->rx_at;
     const uint8_t *p = c->rx + c->rx_at;
     uint32_t n = 0;
     while (n < have && p[n] != '\n') n++;
     if (n == have) {
-        if (have >= sizeof c->u.kex.version) c->gone = true;
+        if (have >= VERSION_MAX) c->gone = true;
         return false;
     }
     c->rx_at += n + 1;
     if (n && p[n - 1] == '\r') n--;
-    if (n < 7 || n >= sizeof c->u.kex.version || memcmp(p, "SSH-2.0", 7) != 0) {
+    if (n < 7 || n >= VERSION_MAX || memcmp(p, "SSH-2.0", 7) != 0) {
         say("sshd: not SSH-2.0\r\n");
         c->gone = true;
         return false;
     }
-    memcpy(c->u.kex.version, p, n);
-    c->u.kex.version_n = n;
+    mbedtls_sha256_init(&c->u.kex.said);
+    mbedtls_sha256_starts(&c->u.kex.said, 0);
+    hash_string(&c->u.kex.said, p, n);
+    hash_string(&c->u.kex.said, VERSION, (uint32_t)strlen(VERSION));
 
-    // KEXINIT both ways. Ours has to be kept: the exchange hash covers both.
+    // KEXINIT both ways. Ours has to be kept until the client's is in the hash.
     wr_t w = { c->u.kex.ours, sizeof c->u.kex.ours, 0, false };
     kexinit_payload(&w);
     c->u.kex.ours_n = w.n;

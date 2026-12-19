@@ -21,3 +21,8 @@ where a change is tried first, not last.
 
 `test.py SSHD PART ...` runs only those parts; a part that fails says where its
 server's log is.
+
+`Sshj.java` does the same with another client's library, the one Mountain Duck and
+Cyberduck use, where there is a Java and the jars: sshj, slf4j-api, asn-one and
+Bouncy Castle's bcprov, bcpkix and bcutil. Mountain Duck carries all of them in its
+`Contents/Resources`. `TEST_PASS` is the password, `SSHD_PASS` for the server.

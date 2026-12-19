@@ -263,6 +263,21 @@ if PART == "room":
 
 # --- rubbish ---
 if PART == "rubbish":
+    # A client that names everything it can do, as sshj does: 2.7 kB of it. And one
+    # that wants a MAC in common, though the cipher needs none.
+    k = socket.create_connection(("127.0.0.1", PORT), 2); k.settimeout(2); k.sendall(b"SSH-2.0-x\r\n"); got = b""
+    whole = lambda: b"\n" in got and len(got) >= (i := got.index(b"\n") + 1) + 4 and len(got) >= i + 4 + struct.unpack(">I", got[i:i + 4])[0]
+    while not whole(): got += k.recv(4096)
+    at = got.index(b"\n") + 1 + 4 + 1 + 1 + 16; lists = []                     # length, padding, the message, the cookie
+    for _ in range(8): n = struct.unpack(">I", got[at:at + 4])[0]; lists.append(got[at + 4:at + 4 + n]); at += 4 + n
+    check("no list is empty that a client may look in", all(lists), lists)
+    ours = [b",".join([x] + [b"another-%d@example.com" % i for i in range(30)]) if j < 4 else x for j, x in enumerate(lists)] + [b"", b""]
+    b = b"\x14" + bytes(16) + b"".join(struct.pack(">I", len(x)) + x for x in ours) + bytes(5); pad = 16 - (len(b) + 5) % 8
+    k.sendall(struct.pack(">IB", len(b) + pad + 1, pad) + b + bytes(pad)); k.settimeout(0.5)
+    try: said = k.recv(100)
+    except TimeoutError: said = None
+    except OSError as e: said = e
+    check(f"a hello of {len(b)} bytes is taken", said is None and len(b) > 2048, said); k.close()
     for n in range(40):
         try:
             k = socket.create_connection(("127.0.0.1", PORT), 2)
