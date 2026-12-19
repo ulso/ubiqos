@@ -56,6 +56,7 @@ int32_t  ubiqos_line_flush(int32_t path, ubiqos_line_t *l);
 bool     ubiqos_help(int argc, char **argv, const char *usage);
 
 int32_t  ubiqos_sock_listen_on(uint32_t stack, uint16_t port);
+int32_t  ubiqos_sock_announce(int32_t sock, const char *service);
 int32_t  ubiqos_sock_accept(int32_t server);
 int32_t  ubiqos_sock_recv(int32_t sock, uint8_t *buf, uint32_t len);
 int32_t  ubiqos_sock_send(int32_t sock, const uint8_t *buf, uint32_t len);

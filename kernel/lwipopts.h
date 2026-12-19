@@ -97,7 +97,7 @@
 #define LWIP_NETIF_EXT_STATUS_CALLBACK 1
 #define LWIP_IGMP                   1
 #define LWIP_NUM_NETIF_CLIENT_DATA  1
-#define MDNS_MAX_SERVICES           2
+#define MDNS_MAX_SERVICES           4      // _http, and see NSAID in lwipmdns.c
 #define LWIP_RAND()                 ((u32_t)rand())
 
 

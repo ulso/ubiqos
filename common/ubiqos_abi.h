@@ -1419,6 +1419,9 @@ typedef struct {
 #define UBIQOS_SOCK_RECVFROM 17u  // arg = socket, buf = &ubiqos_dgram_t -> bytes, 0 none
 #define UBIQOS_SOCK_ADDR     18u  // arg = stack << 16, buf = &ubiqos_dgram_t -> 0, 1 asking
 
+// What a listening socket is for, said to the network -- see ubiqos_sock_announce.
+#define UBIQOS_SOCK_ANNOUNCE 19u  // arg = socket, buf = "_ssh._tcp" -> 0, or -1
+
 // --- WHICH STACK ------------------------------------------------------------
 //
 // There is going to be more than one. The NINA coprocessor carries its own
@@ -2397,6 +2400,20 @@ static inline int32_t ubiqos_ping_state(uint32_t out[3])
     ubiqos_sockbuf_t b = { (uint8_t *)out, 3 * sizeof(uint32_t) };
     return ubiqos_syscall(SYS_WIFISOCK, UBIQOS_SOCK_PINGST,
                           (uint32_t)UBIQOS_SOCK_MAKE(UBIQOS_NET_LWIP, 0),
+                          (uint32_t)(uintptr_t)&b);
+}
+
+// Say by mDNS what a listening socket serves -- "_ssh._tcp" -- so that it is seen
+// in what lists a network's services, under the board's own name and on every
+// interface that has one. It is taken back when the socket closes, or the program
+// that had it ends. One socket may be several things; -1 is too many, or somebody
+// is saying it already, and is no reason not to serve.
+static inline int32_t ubiqos_sock_announce(int32_t sock, const char *service)
+{
+    uint32_t n = 0;
+    while (service[n]) n++;
+    ubiqos_sockbuf_t b = { (uint8_t *)(uintptr_t)service, n };
+    return ubiqos_syscall(SYS_WIFISOCK, UBIQOS_SOCK_ANNOUNCE, (uint32_t)sock,
                           (uint32_t)(uintptr_t)&b);
 }
 

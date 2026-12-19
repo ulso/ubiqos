@@ -36,6 +36,11 @@ then with nobody there -- see [keys.md](keys.md#opening-at-boot-the-key-file).
 That is a way in that opens without anybody present, and it is the reason the
 key file is something to switch on rather than the default.
 
+**It is seen on the network** while it runs: the board says by mDNS that it has
+`_ssh._tcp` and `_sftp-ssh._tcp`, on the cable and the WiFi or Ethernet, so it is
+in what lists a network's services, and `dns-sd -B _ssh._tcp` finds it. When sshd
+ends it says that they are gone.
+
 The key store must be unlocked, because both the password and the host key come
 from it. A board that must answer SSH after a power cut therefore needs somebody
 to type the passphrase first -- which is the same trade as everything else in

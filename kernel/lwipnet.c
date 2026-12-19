@@ -281,6 +281,7 @@ void ubiqos_lwip_start(void)
     mdns_resp_register_name_result_cb(name_result);
     if (mdns_resp_add_netif(&nif, host) == ERR_OK) {
         mdns_resp_add_service(&nif, host, "_http", DNSSD_PROTO_TCP, 80, http_txt, NULL);
+        { extern void ubiqos_mdns_say_services(struct netif *n); ubiqos_mdns_say_services(&nif); }
         mdns_resp_announce(&nif);
         ubiqos_print("net: answering to ");
         ubiqos_print(host);

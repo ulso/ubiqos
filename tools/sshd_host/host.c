@@ -89,6 +89,8 @@ static void unwaiting(int fd) {
     fcntl(fd, F_SETFD, FD_CLOEXEC);
 }
 
+int32_t ubiqos_sock_announce(int32_t sock, const char *service) { (void)sock; (void)service; return -1; }
+
 int32_t ubiqos_sock_listen_on(uint32_t stack, uint16_t port) {
     (void)stack;
     const int fd = socket(AF_INET, SOCK_STREAM, 0), one = 1;

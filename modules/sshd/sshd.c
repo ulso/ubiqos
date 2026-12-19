@@ -1723,5 +1723,10 @@ int main(int argc, char **argv) {
 
     say_num("sshd: listening on port", (int32_t)port);
 
+    // Both names, as a Mac that takes logins has it: the second is what programs
+    // that move files look for. ("_sftp" is an older protocol, on port 115.)
+    ubiqos_sock_announce(server, "_ssh._tcp");
+    ubiqos_sock_announce(server, "_sftp-ssh._tcp");
+
     serve(server);
 }

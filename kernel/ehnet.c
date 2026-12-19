@@ -244,6 +244,7 @@ bool ubiqos_eh_netif_start(void)
 #if LWIP_MDNS_RESPONDER
     if (mdns_resp_add_netif(&wnif, host) == ERR_OK) {
         mdns_resp_add_service(&wnif, host, "_http", DNSSD_PROTO_TCP, 80, NULL, NULL);
+        { extern void ubiqos_mdns_say_services(struct netif *n); ubiqos_mdns_say_services(&wnif); }
         mdns_resp_announce(&wnif);
     } else {
         ubiqos_print("wifi: the mDNS responder would not take this interface\n");

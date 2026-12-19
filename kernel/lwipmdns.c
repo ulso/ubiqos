@@ -28,6 +28,10 @@
 #include "lwip/netif.h"
 #include "lwip/ip_addr.h"
 #include "lwip/ip.h"          // ip_current_netif, inside a recv callback
+#if LWIP_MDNS_RESPONDER
+#include "lwip/apps/mdns.h"
+#include "lwip/apps/mdns_priv.h"   // get_mdns_pcb
+#endif
 #include "../common/ubiqos_abi.h"
 
 void ubiqos_print(const char *s);
@@ -330,3 +334,127 @@ uint32_t ubiqos_mdns_found(uint32_t i, char *out, uint32_t cap)
     out[n] = 0;
     return n;
 }
+
+// --- WHAT THIS BOARD SERVES ---------------------------------------------------
+//
+// The web server's _http is put up with each interface. These come and go with a
+// program's listening socket: ubiqos_sock_announce, and do_close in lwipsock.c.
+// An interface that comes up later, as the radio's does, is told of those there
+// are already.
+#if LWIP_MDNS_RESPONDER
+
+const char *ubiqos_config_hostname(void);
+
+#define NSAID  2u                   // MDNS_MAX_SERVICES is these, _http and one spare
+#define NNETIF 3u
+
+static struct {
+    bool     on;
+    int8_t   sock;
+    uint16_t port;
+    char     type[16];              // "_ssh"; the rest is always _tcp
+    int8_t   slot[NNETIF];          // lwIP's number for it on each interface, or -1
+} said[NSAID];
+
+static void say_on(struct netif *n, uint32_t i)
+{
+    const uint32_t k = netif_get_index(n) - 1u;
+    if (k >= NNETIF || !mdns_resp_netif_active(n)) return;
+    said[i].slot[k] = (int8_t)mdns_resp_add_service(n, ubiqos_config_hostname(), said[i].type,
+                                                    DNSSD_PROTO_TCP, said[i].port, NULL, NULL);
+}
+
+// An interface whose responder has just started.
+void ubiqos_mdns_say_services(struct netif *n)
+{
+    for (uint32_t i = 0; i < NSAID; i++) if (said[i].on) say_on(n, i);
+}
+
+int32_t ubiqos_mdns_say(int sock, uint16_t port, const uint8_t *service, uint32_t len)
+{
+    static const char tail[] = "._tcp";
+    if (len < sizeof tail + 1 || len - (sizeof tail - 1) >= sizeof said[0].type) return -1;
+    len -= sizeof tail - 1;
+    if (service[0] != '_' || memcmp(service + len, tail, sizeof tail - 1)) return -1;
+
+    uint32_t at = NSAID;
+    for (uint32_t i = 0; i < NSAID; i++) {
+        if (!said[i].on) { if (at == NSAID) at = i; }
+        else if (!memcmp(said[i].type, service, len) && !said[i].type[len]) return -1;
+    }
+    if (at == NSAID) return -1;
+
+    memcpy(said[at].type, service, len);
+    said[at].type[len] = 0;
+    said[at].sock = (int8_t)sock;
+    said[at].port = port;
+    memset(said[at].slot, -1, sizeof said[at].slot);
+    said[at].on = true;
+    struct netif *n;
+    NETIF_FOREACH(n) say_on(n, at);
+    return 0;
+}
+
+static uint32_t put_label(uint8_t *out, uint32_t n, const char *s)
+{
+    const uint32_t l = (uint32_t)strlen(s);
+    out[n++] = (uint8_t)l;
+    memcpy(out + n, s, l);
+    return n + l;
+}
+
+// The record that lists the service, with no time left to live, which is how it is
+// unsaid: RFC 6762 section 10.1. lwIP has it under things left to do. Without it a
+// computer goes on showing the service for the 75 minutes it was last told.
+// From the responder's own port, since an answer from any other is not heard.
+static void unsay(struct netif *n, const char *type)
+{
+    static uint8_t msg[160];
+    const char *host = ubiqos_config_hostname();
+    if (strlen(host) > 63 || !get_mdns_pcb()) return;
+    memset(msg, 0, 12);
+    msg[2] = 0x84;                                  // an answer, and ours to give
+    msg[7] = 1;
+    uint32_t at = put_label(msg, 12, type);
+    at = put_label(msg, at, "_tcp");
+    at = put_label(msg, at, "local");
+    msg[at++] = 0;
+    static const uint8_t ptr[8] = { 0, QTYPE_PTR, 0, 1, 0, 0, 0, 0 };
+    memcpy(msg + at, ptr, sizeof ptr);
+    at += sizeof ptr;
+    const uint32_t length = at;
+    at = put_label(msg, at + 2, host);
+    msg[at++] = 0xc0; msg[at++] = 12;               // and the rest as in the question
+    msg[length] = 0; msg[length + 1] = (uint8_t)(at - length - 2);
+
+    struct pbuf *p = pbuf_alloc(PBUF_TRANSPORT, (u16_t)at, PBUF_RAM);
+    if (!p) return;
+    pbuf_take(p, msg, (u16_t)at);
+    ip_addr_t group;
+    IP_ADDR4(&group, 224, 0, 0, 251);
+    udp_sendto_if(get_mdns_pcb(), p, &group, MDNS_PORT, n);
+    pbuf_free(p);
+}
+
+// A listening socket that has closed.
+void ubiqos_mdns_unsay(int sock)
+{
+    for (uint32_t i = 0; i < NSAID; i++) {
+        if (!said[i].on || said[i].sock != sock) continue;
+        said[i].on = false;
+        struct netif *n;
+        NETIF_FOREACH(n) {
+            const uint32_t k = netif_get_index(n) - 1u;
+            if (k >= NNETIF || said[i].slot[k] < 0) continue;
+            mdns_resp_del_service(n, (u8_t)said[i].slot[k]);
+            if (netif_is_up(n) && netif_is_link_up(n)) unsay(n, said[i].type);
+        }
+    }
+}
+
+#else
+void    ubiqos_mdns_say_services(struct netif *n) { (void)n; }
+int32_t ubiqos_mdns_say(int sock, uint16_t port, const uint8_t *service, uint32_t len)
+{ (void)sock; (void)port; (void)service; (void)len; return -1; }
+void    ubiqos_mdns_unsay(int sock) { (void)sock; }
+#endif

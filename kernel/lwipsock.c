@@ -605,6 +605,9 @@ uint32_t ubiqos_lwipsock_slot(uint32_t i)
          | ((uint32_t)(sk[i].npending & 0xfu) << 4);
 }
 
+int32_t ubiqos_mdns_say(int sock, uint16_t port, const uint8_t *service, uint32_t len);
+void    ubiqos_mdns_unsay(int sock);
+
 static int32_t do_close(int i)
 {
     if (i < 0 || i >= NSOCK || !sk[i].used) return -1;
@@ -614,6 +617,7 @@ static int32_t do_close(int i)
         // assertion is a panic here: the first `kill httpd` took the whole
         // machine with it, from the reaper, because httpd's one socket is a
         // listener. Its only callback is accept, and closing one cannot fail.
+        ubiqos_mdns_unsay(i);
         tcp_arg(sk[i].pcb, NULL);
         tcp_accept(sk[i].pcb, NULL);
         tcp_close(sk[i].pcb);
@@ -661,6 +665,9 @@ int32_t ubiqos_lwip_sock_handle(const ubiqos_wifi_sock_t *r, int32_t from)
     case UBIQOS_SOCK_ADDR:
         if (!r->buf || r->len < sizeof(ubiqos_dgram_t)) return -1;
         return do_addr((ubiqos_dgram_t *)r->buf);
+    case UBIQOS_SOCK_ANNOUNCE:
+        if (i < 0 || i >= NSOCK || !sk[i].used || !sk[i].pcb || sk[i].pcb->state != LISTEN || !r->buf) return -1;
+        return ubiqos_mdns_say(i, sk[i].port, r->buf, r->len);
     case UBIQOS_SOCK_PEER: {
         if (i < 0 || i >= NSOCK || !sk[i].used || !sk[i].pcb) return -1;
         if (!r->buf || r->len < sizeof(uint32_t)) return -1;
