@@ -110,18 +110,21 @@ seconds while it goes on. `fsync` does it at once.
 
 What FAT or the board does not do, and what happens instead:
 
-- **No modification times.** The file server gives none out, so every file says
-  the board's last start, as over [WebDAV](webdav.md). A file changed on the
-  board, and not through this connection, looks unchanged to a client that goes
-  by the time.
+- **Times are kept, to two seconds**, and `scp -p`, `put -p` and `rsync`-like
+  programs set them. They need the board to know what time it is, which the
+  network tells it; a file written before that, or before 19 Dec 2026 when none
+  were kept, says the first of January 1980. `ls -l` on the board shows them.
+  The card has what the clock on the wall said, as every FAT card does, and macOS
+  reads a card with today's summer time: in its own slot a file from the other
+  half of the year is an hour out there, and over this connection it is not.
 - **Replacing a file by renaming another over it**, which is how editors save,
   is done in two steps: the old file is moved aside under `.old`, the new one
   takes its name, and only then does the old one go. The power going between the
   steps leaves both, under names that say which is which.
 - **Shortening a file** to anything but nothing is done by copying what is
   kept, up to 256 kB.
-- **No links, no owners, no permissions.** Setting a mode or a time is accepted
-  and does nothing, because refusing makes `scp -p` report an error for a file
+- **No links, no owners, no permissions.** Setting a mode is accepted and does
+  nothing, because refusing makes `scp -p` report an error for a file
   that arrived whole.
 - **The files with passwords in them** -- `/sd/config.txt`, `/sd/wificfg.txt`
   and the key file -- can be replaced but not read, as from the shell.

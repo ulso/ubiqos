@@ -76,6 +76,11 @@ int32_t  ubiqos_interrupt(int32_t path);
 int32_t  ubiqos_hangup(int32_t path);
 
 int32_t  ubiqos_fs_stat(const char *name, uint32_t *size);
+#define UBIQOS_FS_ITSELF 0xffffffffu
+typedef struct { const char *path; uint32_t index; char *name; uint32_t size, mtime, local; } ubiqos_fs_info_t;
+int32_t  ubiqos_fs_info(ubiqos_fs_info_t *i);
+int32_t  ubiqos_fs_touch(const char *path, uint32_t utc);
+void     ubiqos_civil(uint32_t t, uint32_t out[6]);
 int32_t  ubiqos_fs_read(const char *name, uint32_t offset, void *buf, uint32_t len);
 int32_t  ubiqos_fs_write(const char *name, uint32_t offset, const void *buf, uint32_t len);
 int32_t  ubiqos_fs_remove(const char *name);

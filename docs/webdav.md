@@ -22,11 +22,9 @@ read-only unless it says it does class 2, and with one user that is honest.
 A PUT writes `NAME.dav~` and renames it over `NAME` at the end, so an upload
 that breaks off leaves the old file whole.
 
-Every resource says it was modified when the board started (/var/time less
-/var/uptime): the file system call gives no times out and the FAT library
-stamps none. "Now" was tried first and was slow -- a client trusts no copy of
-a file that changed a moment ago. The price of a fixed time: a file changed
-on the board itself, keeping its size, is noticed at the next boot.
+A file says when it was changed, as the card has it. One without a date there --
+the board kept none until 19 Dec 2026 -- says the first of January 1980, always,
+since a client trusts no copy of a file that seems to have changed a moment ago.
 
 ## Speed, 22 Nov 2026 (Fruit Jam, 240 MHz)
 

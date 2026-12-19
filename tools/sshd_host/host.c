@@ -20,6 +20,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -277,6 +278,33 @@ int32_t ubiqos_fs_dir_at(const char *path, uint32_t index, char *name_out, uint3
     }
     closedir(d);
     return attr;
+}
+// Times are kept in twos, and those of an odd volume not at all.
+int32_t ubiqos_fs_info(ubiqos_fs_info_t *i) {
+    char p[1024], name[UBIQOS_DIRNAME_MAX], full[256];
+    struct stat st;
+    i->size = i->mtime = i->local = 0;
+    const bool itself = i->index == UBIQOS_FS_ITSELF;
+    const int32_t attr = itself ? ubiqos_fs_stat(i->path, &i->size) : ubiqos_fs_dir_at(i->path, i->index, name, &i->size);
+    if (attr < 0) return -1;
+    if (!itself) strcpy(i->name, name);
+    snprintf(full, sizeof full, itself ? "%s" : "%s/%s", strcmp(i->path, "/") || itself ? i->path : "", name);
+    if ((on_fat(full) || !strncmp(full, "/tmp/", 5)) && !stat(real(full, p), &st)) {
+        i->mtime = (uint32_t)st.st_mtime & ~1u;
+        i->local = i->mtime + 3600;
+    }
+    return attr;
+}
+int32_t ubiqos_fs_touch(const char *path, uint32_t utc) {
+    char p[1024];
+    struct timeval t[2] = { { .tv_sec = utc ? utc : time(NULL) }, { .tv_sec = utc ? utc : time(NULL) } };
+    return writable_volume(path) && !utimes(real(path, p), t) ? 0 : -1;
+}
+void ubiqos_civil(uint32_t t, uint32_t out[6]) {
+    const time_t w = t; struct tm m;
+    gmtime_r(&w, &m);
+    out[0] = (uint32_t)m.tm_year + 1900; out[1] = (uint32_t)m.tm_mon + 1; out[2] = (uint32_t)m.tm_mday;
+    out[3] = (uint32_t)m.tm_hour; out[4] = (uint32_t)m.tm_min; out[5] = (uint32_t)m.tm_sec;
 }
 int32_t ubiqos_mkdir(const char *path) { char p[1024]; return on_fat(path) && !mkdir(real(path, p), 0755) ? 0 : -1; }
 int32_t ubiqos_rmdir(const char *path) { char p[1024]; return on_fat(path) && !rmdir(real(path, p)) ? 0 : -1; }

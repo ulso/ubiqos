@@ -158,11 +158,12 @@ int _fstat(int fd, struct stat *st)
 // which looks like a broken filesystem rather than a missing translation.
 int _stat(const char *path, struct stat *st)
 {
-    uint32_t size = 0;
-    int32_t attr = ubiqos_fs_stat(path, &size);
+    ubiqos_fs_info_t i = { path, UBIQOS_FS_ITSELF, 0, 0, 0, 0 };
+    int32_t attr = ubiqos_fs_info(&i);
     if (attr < 0) { errno = ENOENT; return -1; }
     st->st_mode = (attr & UBIQOS_ATTR_DIRECTORY) ? S_IFDIR : S_IFREG;
-    st->st_size = (off_t)size;
+    st->st_size = (off_t)i.size;
+    st->st_atime = st->st_mtime = st->st_ctime = (time_t)i.mtime;
     return 0;
 }
 

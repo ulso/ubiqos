@@ -163,10 +163,11 @@ static bool parent_ok(const char *path) {
 }
 
 // --- TIMES -------------------------------------------------------------------
-//
-// The card's times are not kept -- the file server gives none out -- so every
-// file says the board's last start, as over WebDAV. A fixed time is what lets
-// a client trust what it has already fetched.
+
+// A file nothing knows the date of: the board wrote it before it kept times, or
+// before its clock was set. The first day FAT can say, and always the same, so
+// that a client takes it for old and not for changed.
+#define UNDATED 315532800u
 
 static uint32_t number_in(const char *path) {
     char t[24];
@@ -176,25 +177,14 @@ static uint32_t number_in(const char *path) {
     return v;
 }
 
-static uint32_t file_time(void) {
-    static uint32_t at;                  // once: worked out twice it may differ by a second
-    if (!at) {
-        const uint32_t utc = number_in("/var/utc"), up = number_in("/var/uptime");
-        if (utc > up) at = utc - up;
-    }
-    return at ? at : 1767225600u;        // no clock yet: the first of January 2026
-}
-
-// "Dec 19 08:33", as ls -l has it. Howard Hinnant's days-to-date.
-static void short_date(uint32_t t, char out[16]) {
+// "Dec 19 08:33", or "Dec 19  2025" for half a year ago and more, as ls -l has it.
+static void short_date(uint32_t t, uint32_t now, char out[16]) {
     static const char mon[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
-    const uint32_t z = t / 86400u + 719468u, doe = z % 146097u;
-    const uint32_t yoe = (doe - doe / 1460u + doe / 36524u - doe / 146096u) / 365u;
-    const uint32_t doy = doe - (365u * yoe + yoe / 4u - yoe / 100u);
-    const uint32_t mp = (5u * doy + 2u) / 153u;
-    const uint32_t d = doy - (153u * mp + 2u) / 5u + 1u, m = mp < 10 ? mp + 2 : mp - 10;
-    snprintf(out, 16, "%.3s %2u %02u:%02u", mon + m * 3, (unsigned)d,
-             (unsigned)(t / 3600u % 24u), (unsigned)(t / 60u % 60u));
+    uint32_t c[6];
+    ubiqos_civil(t, c);
+    const char *m = mon + (c[1] - 1u) * 3u;
+    if (now - t < 183u * 86400u) snprintf(out, 16, "%.3s %2u %02u:%02u", m, (unsigned)c[2], (unsigned)c[3], (unsigned)c[4]);
+    else snprintf(out, 16, "%.3s %2u  %4u", m, (unsigned)c[2], (unsigned)(c[0] % 10000u));
 }
 
 // --- ANSWERS -----------------------------------------------------------------
@@ -228,25 +218,36 @@ static void status(conn_t *c, uint32_t id, uint32_t code) {
     send_answer(c, &w);
 }
 
-static void put_attrs(wr_t *w, bool dir, uint32_t size) {
+static void put_attrs(wr_t *w, bool dir, uint32_t size, uint32_t mtime) {
+    if (!mtime) mtime = UNDATED;
     w_u32(w, ATTR_SIZE | ATTR_UIDGID | ATTR_PERM | ATTR_TIME);
     w_u32(w, 0);
     w_u32(w, size);
     w_u32(w, 0);                         // nobody's, or everybody's
     w_u32(w, 0);
     w_u32(w, dir ? 0040755u : 0100644u);
-    w_u32(w, file_time());
-    w_u32(w, file_time());
+    w_u32(w, mtime);
+    w_u32(w, mtime);
 }
 
-static void put_name(wr_t *w, const char *name, bool dir, uint32_t size) {
+static void put_name(wr_t *w, const char *name, bool dir, const ubiqos_fs_info_t *i, uint32_t now) {
     char when[16], line[UBIQOS_DIRNAME_MAX + PATH_CAP];
-    short_date(file_time(), when);
+    short_date(i->local ? i->local : UNDATED, now, when);
     const int n = snprintf(line, sizeof line, "%s    1 ubiqos   ubiqos   %10lu %s %s",
-                           dir ? "drwxr-xr-x" : "-rw-r--r--", (unsigned long)size, when, name);
+                           dir ? "drwxr-xr-x" : "-rw-r--r--", (unsigned long)i->size, when, name);
     w_str(w, name);
     w_strn(w, line, n < (int)sizeof line ? (uint32_t)n : sizeof line - 1);
-    put_attrs(w, dir, size);
+    put_attrs(w, dir, i->size, i->mtime);
+}
+
+// What STAT and FSTAT say of a path.
+static void send_attrs(conn_t *c, uint32_t id, const char *path) {
+    ubiqos_fs_info_t i = { path, UBIQOS_FS_ITSELF, NULL, 0, 0, 0 };
+    const int32_t attr = ubiqos_fs_info(&i);
+    if (attr < 0) { status(c, id, FX_NO_SUCH_FILE); return; }
+    wr_t w = answer(c->sftp, FXP_ATTRS, id);
+    put_attrs(&w, (attr & UBIQOS_ATTR_DIRECTORY) != 0, i.size, i.mtime);
+    send_answer(c, &w);
 }
 
 // --- HANDLES -----------------------------------------------------------------
@@ -374,18 +375,24 @@ static bool set_size(sftp_t *s, const char *path, uint32_t want) {
     return true;
 }
 
-// Only a size means anything here. Times and permissions are accepted and
+// A size and a time mean something here. Owners and permissions are accepted and
 // dropped: refusing them makes `scp -p` and every sync client report an error
-// for a file that arrived whole.
+// for a file that arrived whole. The time goes last, since a size is a change.
 static void do_setstat(conn_t *c, uint32_t id, const char *path, rd_t *r) {
     const uint32_t flags = r_u32(r);
-    uint32_t hi = 0, lo = 0;
+    uint32_t hi = 0, lo = 0, mtime = 0;
     if (flags & ATTR_SIZE) { hi = r_u32(r); lo = r_u32(r); }
+    if (flags & ATTR_UIDGID) { r_u32(r); r_u32(r); }
+    if (flags & ATTR_PERM) r_u32(r);
+    if (flags & ATTR_TIME) { r_u32(r); mtime = r_u32(r); }
     if (r->over) { status(c, id, FX_BAD_MESSAGE); return; }
     uint32_t size;
     if (attr_of(path, &size) < 0) { status(c, id, FX_NO_SUCH_FILE); return; }
-    if (!(flags & ATTR_SIZE)) { status(c, id, FX_OK); return; }
-    status(c, id, !hi && set_size(c->sftp, path, lo) ? FX_OK : FX_FAILURE);
+    if ((flags & ATTR_SIZE) && (hi || !set_size(c->sftp, path, lo))) { status(c, id, FX_FAILURE); return; }
+    // One that cannot be kept -- before 1980, or on a volume without them -- is
+    // dropped like the rest.
+    if (mtime) ubiqos_fs_touch(path, mtime);
+    status(c, id, FX_OK);
 }
 
 // As many entries as fit in one answer. "." and ".." first, which clients
@@ -396,9 +403,11 @@ static void do_readdir(conn_t *c, uint32_t id, handle_t *h) {
     const uint32_t count_at = w.n;
     uint32_t count = 0;
     w_u32(&w, 0);
+    const uint32_t now = number_in("/var/utc");
     if (h->index == 0) {
-        put_name(&w, ".", true, 0);
-        put_name(&w, "..", true, 0);
+        const ubiqos_fs_info_t none = { 0 };
+        put_name(&w, ".", true, &none, now);
+        put_name(&w, "..", true, &none, now);
         count = 2;
     }
     // The longest entry there can be: a name twice, the columns, the attributes.
@@ -406,13 +415,13 @@ static void do_readdir(conn_t *c, uint32_t id, handle_t *h) {
     const uint32_t room = chan_room(c) < w.cap ? chan_room(c) : w.cap;
     while (w.n + most < room) {
         char raw[UBIQOS_DIRNAME_MAX], name[UBIQOS_DIRNAME_MAX];
-        uint32_t size = 0;
-        const int32_t attr = ubiqos_fs_dir_at(h->path, h->index, raw, &size);
+        ubiqos_fs_info_t i = { h->path, h->index, raw, 0, 0, 0 };
+        const int32_t attr = ubiqos_fs_info(&i);
         if (attr < 0) break;
         h->index++;
         ubiqos_pretty_name(raw, name);
         if (name[0] == '.' && (!name[1] || (name[1] == '.' && !name[2]))) continue;
-        put_name(&w, name, is_dir(attr), size);
+        put_name(&w, name, is_dir(attr), &i, now);
         count++;
     }
     if (!h->index) h->index = 0xffffffffu;       // an empty one: "." only once
@@ -521,14 +530,9 @@ static void do_request(conn_t *c, uint8_t type, rd_t *r) {
         case FXP_FSETSTAT:
             do_setstat(c, id, h->path, r);
             return;
-        case FXP_FSTAT: {
-            const int32_t attr = attr_of(h->path, &size);
-            if (attr < 0) { status(c, id, FX_NO_SUCH_FILE); return; }
-            wr_t w = answer(s, FXP_ATTRS, id);
-            put_attrs(&w, is_dir(attr), size);
-            send_answer(c, &w);
+        case FXP_FSTAT:
+            send_attrs(c, id, h->path);
             return;
-        }
         default: break;
         }
 
@@ -585,14 +589,9 @@ static void do_request(conn_t *c, uint8_t type, rd_t *r) {
         do_open(c, id, path, flags & 0x3fu);
         return;
     }
-    case FXP_STAT: case FXP_LSTAT: {
-        const int32_t attr = attr_of(path, &size);
-        if (attr < 0) { status(c, id, FX_NO_SUCH_FILE); return; }
-        wr_t w = answer(s, FXP_ATTRS, id);
-        put_attrs(&w, is_dir(attr), size);
-        send_answer(c, &w);
+    case FXP_STAT: case FXP_LSTAT:
+        send_attrs(c, id, path);
         return;
-    }
     case FXP_SETSTAT:
         do_setstat(c, id, path, r);
         return;
@@ -626,8 +625,9 @@ static void do_request(conn_t *c, uint8_t type, rd_t *r) {
     case FXP_REALPATH: {
         wr_t w = answer(s, FXP_NAME, id);
         w_u32(&w, 1);
-        const int32_t attr = attr_of(path, &size);
-        put_name(&w, path, is_dir(attr), size);
+        ubiqos_fs_info_t i = { path, UBIQOS_FS_ITSELF, NULL, 0, 0, 0 };
+        const bool dir = is_dir(ubiqos_fs_info(&i));
+        put_name(&w, path, dir, &i, number_in("/var/utc"));
         send_answer(c, &w);
         return;
     }

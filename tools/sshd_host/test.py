@@ -77,6 +77,12 @@ if PART == "shell":
 
 # --- copies, of awkward lengths ---
 if PART == "copies":
+    put(W + "/old", b"old"); os.utime(W + "/old", (1700000000, 1700000000))
+    r1 = run([*SCP, "-p", W + "/old", f"{H}:/sd/old"]); r2 = run([*SCP, "-p", f"{H}:/sd/old", W + "/back"])
+    check("a date there and back with scp -p", r1.returncode == r2.returncode == 0 and os.stat(ROOT + "/sd/old").st_mtime == os.stat(W + "/back").st_mtime == 1700000000,
+          (r1.stderr, r2.stderr, os.path.exists(W + "/back") and os.stat(W + "/back").st_mtime))
+    r = sftp("ls -l /sd\nput " + W + "/old /sd/new\nls -ln /sd\n"); check("the date is in a listing, with its year", b"Nov 14  2023 old" in r.stdout, r.stdout + r.stderr)
+    check("and without -p it is today's", time.time() - os.stat(ROOT + "/sd/new").st_mtime < 60)
     for n in (0, 1, 511, 512, 513, 4083, 4096, 32767, 32768, 32769, 100001, 3_000_000):
         d = blob(n); put(W + "/up", d)
         r = run([*SCP, W + "/up", f"{H}:/sd/f{n}"])

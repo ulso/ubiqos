@@ -568,13 +568,14 @@ m3ApiRawFunction(wasi_fd_filestat_get)
     // By name, because that is what can be asked. A descriptor whose name is
     // not known -- the console, or one this did not open -- answers zero, and
     // for a stream that is the truth rather than a failure.
-    uint32_t size = 0;
-    const char *name = wasi_name_of((int32_t)fd);
-    if (name) ubiqos_fs_stat(name, &size);
+    ubiqos_fs_info_t i = { wasi_name_of((int32_t)fd), UBIQOS_FS_ITSELF, 0, 0, 0, 0 };
+    if (i.path) ubiqos_fs_info(&i);
 
-    // { dev u64, ino u64, filetype u8, nlink u64, size u64, ... }
+    // { dev u64, ino u64, filetype u8, nlink u64, size u64, then read, changed and
+    //   its entry changed, in nanoseconds }
     buf[16] = 4;                       // regular file
-    wasi_put64(buf + 32, (uint64_t)size);
+    wasi_put64(buf + 32, (uint64_t)i.size);
+    for (uint32_t k = 40; k < 64; k += 8) wasi_put64(buf + k, (uint64_t)i.mtime * 1000000000u);
     m3ApiReturn(WASI_OK);
 }
 
@@ -848,14 +849,15 @@ m3ApiRawFunction(wasi_path_filestat_get)
     char name[80];
     if (!wasi_path_name(path, path_len, name, sizeof name)) m3ApiReturn(WASI_EINVAL);
 
-    uint32_t size = 0;
-    int32_t attr = ubiqos_fs_stat(name, &size);
+    ubiqos_fs_info_t info = { name, UBIQOS_FS_ITSELF, 0, 0, 0, 0 };
+    int32_t attr = ubiqos_fs_info(&info);
     if (attr < 0) m3ApiReturn(WASI_ENOENT);
 
     for (uint32_t i = 0; i < 64; i++) buf[i] = 0;
     // { dev u64, ino u64, filetype u8, nlink u64, size u64, ... }
     buf[16] = (attr & UBIQOS_ATTR_DIRECTORY) ? 3 : 4;   // directory, else regular
-    wasi_put64(buf + 32, (uint64_t)size);
+    wasi_put64(buf + 32, (uint64_t)info.size);
+    for (uint32_t k = 40; k < 64; k += 8) wasi_put64(buf + k, (uint64_t)info.mtime * 1000000000u);
     m3ApiReturn(WASI_OK);
 }
 

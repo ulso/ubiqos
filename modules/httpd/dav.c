@@ -21,9 +21,8 @@
 // reason it is its own key and not ssh's: key set dav.password, and only the
 // kernel ever compares it. The name given with it is ignored.
 //
-// Not kept: modification times. The card's file system call does not give
-// them out, so every resource says it changed now; a client then never
-// trusts a cached copy, which costs a fetch and cannot show a stale file.
+// A resource says when it was changed, from the card. Setting that, which is a
+// property like any other, is accepted and ignored.
 
 bool http_send_all(int32_t sock, const uint8_t *p, uint32_t n);
 void dav_log(const char *s, uint32_t n);
@@ -327,6 +326,15 @@ static int32_t attr_of(const char *path, uint32_t *size) {
     return a;
 }
 
+// The same, and when it was changed.
+static int32_t attr_and_time(const char *path, uint32_t *size, uint32_t *mtime) {
+    ubiqos_fs_info_t i = { path, UBIQOS_FS_ITSELF, 0, 0, 0, 0 };
+    const int32_t a = ubiqos_fs_info(&i);
+    *size = i.size;
+    *mtime = i.mtime;
+    return a;
+}
+
 static bool is_dir(int32_t attr) { return attr >= 0 && (attr & UBIQOS_ATTR_DIRECTORY); }
 
 static void join(const char *dir, const char *name, char *out) {
@@ -368,86 +376,28 @@ static bool remove_tree(const char *path, uint32_t depth) {
 
 // --- DATES -------------------------------------------------------------------
 //
-// "Sun, 22 Nov 2026 16:44:09 GMT". The card's file system call gives no times
-// out (and the FAT library stamps none in), so every resource says the same
-// one: when the board started, from /var/time less /var/uptime. It said "now"
-// at first, which was honest and slow -- a client that is told a file changed
-// a moment ago trusts no copy of it, and Finder fetched the card's 1.9 MB
-// sound files again for every preview while everything else waited. A fixed
-// time lets it keep what it has fetched. The price is that a file changed on
-// the board itself, keeping its size, is not noticed until the next boot.
-// It is local time and says GMT; for a time that only has to stay put, an
-// hour does not matter.
-
-static uint32_t num2(const char *p, uint32_t n) {
-    uint32_t v = 0;
-    for (uint32_t i = 0; i < n; i++) v = v * 10u + (uint32_t)(p[i] - '0');
-    return v;
-}
-
-// Howard Hinnant's, as uptime has them.
-static int32_t days_from_civil(int32_t y, uint32_t m, uint32_t d) {
-    y -= m <= 2;
-    const int32_t era = (y >= 0 ? y : y - 399) / 400;
-    const uint32_t yoe = (uint32_t)(y - era * 400);
-    const uint32_t doy = (153u * (m > 2 ? m - 3 : m + 9) + 2u) / 5u + d - 1u;
-    const uint32_t doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
-    return era * 146097 + (int32_t)doe - 719468;
-}
-
-static void civil_from_days(int32_t z, uint32_t *y, uint32_t *m, uint32_t *d) {
-    z += 719468;
-    const int32_t era = (z >= 0 ? z : z - 146096) / 146097;
-    const uint32_t doe = (uint32_t)(z - era * 146097);
-    const uint32_t yoe = (doe - doe / 1460u + doe / 36524u - doe / 146096u) / 365u;
-    const uint32_t doy = doe - (365u * yoe + yoe / 4u - yoe / 100u);
-    const uint32_t mp = (5u * doy + 2u) / 153u;
-    *d = doy - (153u * mp + 2u) / 5u + 1u;
-    *m = mp < 10 ? mp + 3 : mp - 9;
-    *y = (uint32_t)((int32_t)yoe + era * 400) + (*m <= 2);
-}
-
-static uint32_t read_small(const char *path, char *out, uint32_t cap) {
-    const int32_t fd = ubiqos_open_flags(path, UBIQOS_O_RDONLY);
-    if (fd < 0) return 0;
-    const int32_t r = ubiqos_read(fd, (uint8_t *)out, cap - 1);
-    ubiqos_close(fd);
-    const uint32_t got = r > 0 ? (uint32_t)r : 0;
-    out[got] = 0;
-    return got;
-}
-
-static void http_date(char *out) {
-    char t[32], up[16];
-    uint32_t y = 2026, mo = 1, d = 1, h = 0, mi = 0, s = 0;
-    if (read_small("/var/time", t, sizeof t) >= 19 && t[4] == '-' && t[0] >= '0' && t[0] <= '9') {
-        uint32_t secs = 0;
-        read_small("/var/uptime", up, sizeof up);
-        for (const char *p = up; *p >= '0' && *p <= '9'; p++) secs = secs * 10u + (uint32_t)(*p - '0');
-        const int32_t days = days_from_civil((int32_t)num2(t, 4), num2(t + 5, 2), num2(t + 8, 2));
-        uint32_t when = (uint32_t)days * 86400u + num2(t + 11, 2) * 3600u + num2(t + 14, 2) * 60u
-                      + num2(t + 17, 2) - secs;
-        civil_from_days((int32_t)(when / 86400u), &y, &mo, &d);
-        when %= 86400u;
-        h = when / 3600u; mi = when / 60u % 60u; s = when % 60u;
-    }
-    // Sakamoto's day of the week.
-    static const uint8_t k[12] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
-    uint32_t yy = mo < 3 ? y - 1 : y;
-    const uint32_t wd = (yy + yy / 4 - yy / 100 + yy / 400 + k[(mo - 1) % 12] + d) % 7;
-    static const char days[] = "SunMonTueWedThuFriSat";
+// "Sun, 22 Nov 2026 16:44:09 GMT". A file nothing knows the date of -- the board
+// wrote it before it kept times, or before its clock was set -- has one all the
+// same, the first day FAT can say: a client told that a file changed a moment ago
+// trusts no copy of it, and Finder fetched the card's 1.9 MB sound files again
+// for every preview while everything else waited.
+static void http_date(uint32_t when, char *out) {
+    uint32_t c[6];
+    if (!when) when = 315532800u;
+    ubiqos_civil(when, c);
+    static const char days[] = "ThuFriSatSunMonTueWed";          // 1970 began on a Thursday
     static const char mons[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
     uint32_t o = 0;
-    for (uint32_t i = 0; i < 3; i++) out[o++] = days[wd * 3 + i];
+    for (uint32_t i = 0; i < 3; i++) out[o++] = days[when / 86400u % 7u * 3u + i];
     out[o++] = ','; out[o++] = ' ';
-    out[o++] = (char)('0' + d / 10); out[o++] = (char)('0' + d % 10); out[o++] = ' ';
-    for (uint32_t i = 0; i < 3; i++) out[o++] = mons[((mo - 1) % 12) * 3 + i];
+    out[o++] = (char)('0' + c[2] / 10); out[o++] = (char)('0' + c[2] % 10); out[o++] = ' ';
+    for (uint32_t i = 0; i < 3; i++) out[o++] = mons[(c[1] - 1u) * 3u + i];
     out[o++] = ' ';
-    o += dec(y, out + o);
-    out[o++] = ' ';
-    out[o++] = (char)('0' + h / 10); out[o++] = (char)('0' + h % 10); out[o++] = ':';
-    out[o++] = (char)('0' + mi / 10); out[o++] = (char)('0' + mi % 10); out[o++] = ':';
-    out[o++] = (char)('0' + s / 10); out[o++] = (char)('0' + s % 10);
+    o += dec(c[0], out + o);
+    for (uint32_t i = 3; i < 6; i++) {
+        out[o++] = i == 3 ? ' ' : ':';
+        out[o++] = (char)('0' + c[i] / 10); out[o++] = (char)('0' + c[i] % 10);
+    }
     for (const char *q = " GMT"; *q; q++) out[o++] = *q;
     out[o] = 0;
 }
@@ -502,8 +452,8 @@ static void prop_response(int32_t sock, const char *fs, const char *name, bool d
 }
 
 static void do_propfind(int32_t sock, const char *req, const char *fs) {
-    uint32_t size;
-    const int32_t a = attr_of(fs, &size);
+    uint32_t size, mtime;
+    const int32_t a = attr_and_time(fs, &size, &mtime);
     if (a < 0 && !(fs[3] == 0)) { reply(sock, "404 Not Found", 0, "not found"); return; }
     const bool dir = fs[3] == 0 || is_dir(a);
 
@@ -512,7 +462,7 @@ static void do_propfind(int32_t sock, const char *req, const char *fs) {
     const bool one = !depth || depth[0] != '0';     // 1 and infinity both get one level
 
     char date[40];
-    http_date(date);
+    http_date(mtime, date);
     chunked_head(sock, "207 Multi-Status", "application/xml; charset=utf-8", 0);
     static const char top[] = "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">";
     chunk(sock, top, sizeof top - 1);
@@ -526,7 +476,8 @@ static void do_propfind(int32_t sock, const char *req, const char *fs) {
         uint32_t i = 0, csize;
         while (entry(fs, &i, name, &csize)) {
             join(fs, name, child);
-            const int32_t ca = attr_of(child, 0);
+            const int32_t ca = attr_and_time(child, &csize, &mtime);
+            http_date(mtime, date);
             prop_response(sock, child, name, is_dir(ca), csize, date);
         }
     }
@@ -564,15 +515,15 @@ static bool range_of(const char *req, uint32_t size, uint32_t *first, uint32_t *
 }
 
 static void do_get(int32_t sock, const char *req, const char *fs, bool head) {
-    uint32_t size;
-    const int32_t a = attr_of(fs, &size);
+    uint32_t size, mtime;
+    const int32_t a = attr_and_time(fs, &size, &mtime);
     if (a < 0) { reply(sock, "404 Not Found", 0, "not found"); return; }
     if (is_dir(a)) { reply(sock, "200 OK", 0, head ? 0 : "a directory: mount it, do not browse it\n"); return; }
     uint32_t first = 0, last = size ? size - 1 : 0;
     const bool part = range_of(req, size, &first, &last);
     const uint32_t count = size ? last - first + 1 : 0;
     char date[40], hdr[300];
-    http_date(date);
+    http_date(mtime, date);
     uint32_t o = 0;
     o = put(hdr, o, sizeof hdr, part ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n");
     o = put(hdr, o, sizeof hdr, "Content-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nLast-Modified: ");

@@ -70,21 +70,22 @@
 // exactly as a C library would define it for you.
 extern __thread int errno;
 
-// Existence, and the size if wanted. Enough of stat for what porting asks of
-// it; there are no owners, times or permissions here to report.
+// Existence, the size and the time it was changed. Enough of stat for what
+// porting asks of it; there are no owners or permissions here to report.
 struct stat {
     uint32_t st_size;
     uint32_t st_mode;
+    uint32_t st_mtime;             // seconds since 1970 UTC, 0 when not known
 };
 #define S_IFDIR   0x10
 #define S_ISDIR(m) (((m) & S_IFDIR) != 0)
 
 static inline int stat(const char *path, struct stat *st)
 {
-    uint32_t size = 0;
-    int32_t attr = ubiqos_fs_stat(path, &size);
+    ubiqos_fs_info_t i = { path, UBIQOS_FS_ITSELF, 0, 0, 0, 0 };
+    int32_t attr = ubiqos_fs_info(&i);
     if (attr < 0) { errno = ENOENT; return -1; }
-    if (st) { st->st_size = size; st->st_mode = (uint32_t)attr; }
+    if (st) { st->st_size = i.size; st->st_mode = (uint32_t)attr; st->st_mtime = i.mtime; }
     return 0;
 }
 
