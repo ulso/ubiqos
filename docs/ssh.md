@@ -90,6 +90,10 @@ A file is never held whole. A client asks for 32 or 64 kB at a time; the answer
 goes out as it is read from the card, and what is written goes to the card as
 it arrives, through 16 kB -- or 4 kB on a board without the memory for that.
 
+On the Fruit Jam, over the cable, a megabyte comes from the card at 220 kB/s and
+goes to it at 29. What sets the second figure is the card, which is written a
+sector at a time.
+
 What FAT or the board does not do, and what happens instead:
 
 - **No modification times.** The file server gives none out, so every file says
@@ -126,9 +130,11 @@ they are still there. One that does not answer in five seconds -- a Mac that was
 closed, or carried away -- makes way; if all of them answer, the newcomer is
 turned away at once. Nobody is dropped for being quiet alone.
 
-A key exchange is 0.3 seconds of arithmetic at 150 MHz, and everybody waits for
-that. So does a file operation: one client's `mkdir` is done before another's
-key is looked at.
+Everybody does wait for a key exchange, 0.3 seconds of arithmetic at 150 MHz,
+and for a file operation: one client's write is on the card before another's
+key is looked at. On the Fruit Jam a key in a shell is answered in 30 ms, also
+while a file is fetched from the board; while one is sent to it, in 0.2 seconds
+and at worst 0.8.
 
 **No new keys in the middle of a session.** OpenSSH asks for them after 64 GB; a
 client set to ask sooner (`RekeyLimit`) is told no and disconnected.
