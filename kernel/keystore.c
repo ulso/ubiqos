@@ -4,6 +4,7 @@
 #include "crypto.h"
 #include "flashmod.h"
 #include "flashwrite.h"
+#include "inflash.h"
 #include "tlsf.h"
 #include "critical.h"
 #include "hardware/flash.h"
@@ -331,6 +332,10 @@ const uint8_t *ubiqos_keys_value(const char *name, uint32_t *len_out)
 
 // --- writing ----------------------------------------------------------------
 //
+// Opening the store, and what is asked for once in a board's life. The file
+// server does all of it.
+#define IN_FLASH UBIQOS_IN_FLASH("keys")
+
 // A change to the key-file wrapping, for seal_and_write to put in the copy
 // it writes: 1 puts these in, 2 takes the wrapping out, 0 leaves it.
 static uint32_t pending_wrap;
@@ -454,7 +459,7 @@ int32_t ubiqos_keys_remove(const char *name)
 // Forget the whole store: both copies erased, and with them every key and the
 // passphrase that opened them. There is no way back, which is the point --
 // a board being passed on should not carry anybody's secrets.
-int32_t ubiqos_keys_destroy(void)
+IN_FLASH int32_t ubiqos_keys_destroy(void)
 {
     ubiqos_keys_lock();
     const uint32_t first = UBIQOS_FLASH_KEYS_BASE - XIP_BASE;
@@ -464,7 +469,7 @@ int32_t ubiqos_keys_destroy(void)
     return 0;
 }
 
-int32_t ubiqos_keys_unlock(const uint8_t *pass, uint32_t plen)
+IN_FLASH int32_t ubiqos_keys_unlock(const uint8_t *pass, uint32_t plen)
 {
     if (!pass || !plen) return -1;
     if (plain) return 0;                         // already open
@@ -558,7 +563,7 @@ bool ubiqos_keys_unattended(void)
 // Make a new key file: its bytes go to token_out, for the caller to write to
 // the card, and the wrapping they open goes into flash. Asked again, it makes
 // another, and the old file stops working.
-int32_t ubiqos_keys_unattended_on(uint8_t token_out[32])
+IN_FLASH int32_t ubiqos_keys_unattended_on(uint8_t token_out[32])
 {
     if (!plain) return -5;
     uint8_t k[32];
@@ -586,7 +591,7 @@ int32_t ubiqos_keys_unattended_off(void)
 
 // Open the store with a key file's bytes rather than a passphrase. -6 is what
 // a wrong passphrase gets too: this file is not the one, or the store changed.
-int32_t ubiqos_keys_unlock_file(const uint8_t token[32])
+IN_FLASH int32_t ubiqos_keys_unlock_file(const uint8_t token[32])
 {
     if (plain) return 0;
     if (!copy_has_wrap(live)) return -7;         // no key file was made for this store

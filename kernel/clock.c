@@ -7,6 +7,7 @@
 // accuracy rather than correctness.
 
 #include "clock.h"
+#include "inflash.h"
 #include "pico/time.h"
 
 static uint32_t base_utc;      // the second we were told
@@ -73,11 +74,7 @@ const char *ubiqos_clock_zone_name(void)
 // in flash rather than being copied into SRAM with the rest of the kernel:
 // see kernel/ld/section_copy_to_ram_rodata.incl. What runs on every reading
 // of the clock -- in_summer and what it calls -- is above, and is copied.
-#if defined(__ELF__)
-#define IN_FLASH __attribute__((section(".text.flash.clock")))
-#else
-#define IN_FLASH
-#endif
+#define IN_FLASH UBIQOS_IN_FLASH("clock")
 
 typedef struct { const char *s; uint32_t n, i; } cursor_t;
 

@@ -26,7 +26,9 @@
  * Kernel code of the same kind -- run at boot or on a command, by a thread,
  * never from an interrupt -- goes in a section named .text.flash.*, and is
  * kept here too: the time zone's parser in clock.c, 8 Nov 2026, whose 2 kB in
- * SRAM moved the riscv framebuffer build's .bss a whole page. Without this
+ * SRAM moved the riscv framebuffer build's .bss a whole page, and since
+ * 20 Dec the file server's settings and key store unlocking, when file dates
+ * had done the same again. kernel/inflash.h is how it is marked. Without this
  * file the SDK's own *(.text*) takes such a section into SRAM as before.
  */
 SECTIONS

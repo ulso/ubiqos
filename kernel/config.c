@@ -37,6 +37,7 @@
 #include <string.h>
 #include "config.h"
 #include "flashwrite.h"
+#include "inflash.h"
 #include "fat32.h"
 #include "clock.h"
 #include "tlsf.h"
@@ -71,6 +72,14 @@ static char host[32] = UBIQOS_DEFAULT_HOSTNAME;
 static char ssid[33];
 static char pass[64];
 static bool done;
+
+// One line of settings being put together, from the card's file or from the
+// flash: read_the_file and take_text, never both at once.
+static char line[160];
+
+// The file server reads the settings at boot and writes them on `config set`;
+// that half of this file runs from flash. What others ask for is copied.
+#define IN_FLASH UBIQOS_IN_FLASH("config")
 
 // 192.168.7.1, the address a Linux board in USB gadget mode takes, so that the
 // computer gets 192.168.7.2. A subnet of its own for the cable -- see
@@ -162,7 +171,7 @@ static void take_timezone(const char *v, uint32_t n) {
 // addresses a link can have; 169.254 is what this replaced; and the last number
 // must leave room for the computer's, which is one more, below the broadcast
 // address of the /24.
-static bool parse_usb_address(const char *v, uint32_t n, uint32_t *out) {
+IN_FLASH static bool parse_usb_address(const char *v, uint32_t n, uint32_t *out) {
     uint32_t a = 0, i = 0;
     for (int part = 0; part < 4; part++) {
         uint32_t x = 0, digits = 0;
@@ -219,7 +228,7 @@ static void take_wifi_keepalive(const char *v, uint32_t n) {
 }
 
 // One line, already stripped of its newline.
-static void take_line(char *l, uint32_t n) {
+IN_FLASH static void take_line(char *l, uint32_t n) {
     // A comment starts at a '#' that begins the line or follows a blank, and
     // NOT at one in the middle of a word.
     //
@@ -275,7 +284,7 @@ static void take_line(char *l, uint32_t n) {
 
 // The reading itself. ubiqos_config_read wraps it and is the only thing that
 // says the card has been looked at -- see the note there.
-static bool read_the_file(const char *path)
+IN_FLASH static bool read_the_file(const char *path)
 {
     const ubiqos_fsops_t *ops = ubiqos_fat_ops_ptr();
     if (!ops || !ops->read_at) return false;
@@ -287,7 +296,6 @@ static bool read_the_file(const char *path)
     // this runs on the filesystem server's four kilobytes of stack, and a
     // buffer big enough for any config.txt anybody might write is exactly the
     // kind of thing that fits until the day it does not.
-    static char line[160];
     uint8_t chunk[64];
     uint32_t fill = 0, at = 0;
     bool overlong = false;
@@ -374,8 +382,7 @@ static const char *line_key(const char *l, uint32_t n, uint32_t *keylen) {
 }
 
 // Every line of a text, as the file's lines are taken.
-static uint32_t take_text(const char *t, uint32_t n) {
-    static char line[160];
+IN_FLASH static uint32_t take_text(const char *t, uint32_t n) {
     uint32_t fill = 0, lines = 0;
     for (uint32_t i = 0; i <= n; i++) {
         if (i == n || t[i] == '\n') {
@@ -394,7 +401,7 @@ extern tlsf_pool_t ubiqos_mem_pool;
 // forget it. Checked as config.txt's own reading checks it, so that what is
 // kept is always something the next start will take. Nothing changes until
 // that start: the name has been announced, and the address is the link's.
-int32_t ubiqos_config_store(const char *key, const char *value) {
+IN_FLASH int32_t ubiqos_config_store(const char *key, const char *value) {
     // usb_address only where there is a network on the USB cable; see
     // UBIQOS_HAS_USB_NETWORK.
 #if !UBIQOS_HAS_USB_NETWORK
@@ -469,7 +476,7 @@ int32_t ubiqos_config_store(const char *key, const char *value) {
     return same ? 0 : UBIQOS_CFG_EFLASH;
 }
 
-void ubiqos_config_read(void)
+IN_FLASH void ubiqos_config_read(void)
 {
     // Flash first; the card after it wins.
     uint32_t kept_len = 0;
