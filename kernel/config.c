@@ -36,13 +36,12 @@
 #include <stdbool.h>
 #include <string.h>
 #include "config.h"
+#include "flashwrite.h"
 #include "fat32.h"
 #include "clock.h"
 #include "tlsf.h"
 #include "flashmod.h"
 #include "hardware/flash.h"
-#include "hardware/sync.h"
-#include "pico/platform.h"
 #include "hardware/regs/addressmap.h"
 #include "../common/ubiqos_abi.h"
 
@@ -389,15 +388,6 @@ static uint32_t take_text(const char *t, uint32_t n) {
     return lines;
 }
 
-// Same copy as the key store's: erase, then program, with this core's
-// interrupts off throughout, from code that is not in the flash being erased.
-static void __not_in_flash_func(write_sector)(uint32_t offset, const uint8_t *data) {
-    const uint32_t st = save_and_disable_interrupts();
-    flash_range_erase(offset, FLASH_SECTOR_SIZE);
-    if (data) flash_range_program(offset, data, CFG_IMAGE_BYTES);
-    restore_interrupts(st);
-}
-
 extern tlsf_pool_t ubiqos_mem_pool;
 
 // Keep KEY = VALUE, replacing what was kept for it, or with an empty VALUE
@@ -467,7 +457,10 @@ int32_t ubiqos_config_store(const char *key, const char *value) {
 
     // Nothing left to keep is an erased sector, which reads as none.
     const uint32_t offset = UBIQOS_FLASH_CONFIG_BASE - XIP_BASE;
-    write_sector(offset, n ? img : 0);
+    if (!ubiqos_flash_write_sector(offset, n ? img : 0, CFG_IMAGE_BYTES)) {
+        ubiqos_tlsf_free(ubiqos_mem_pool, img);
+        return UBIQOS_CFG_EFLASH;
+    }
 
     const uint8_t *now = (const uint8_t *)(uintptr_t)UBIQOS_FLASH_CONFIG_BASE;
     const bool same = n ? memcmp(now, img, CFG_IMAGE_BYTES) == 0

@@ -48,10 +48,4 @@ int32_t  ubiqos_keys_unlock_file(const uint8_t token[32]);
 // flash and stays valid until the store is written again.
 const uint8_t *ubiqos_keys_value(const char *name, uint32_t *len_out);
 
-// Core 1 calls this from its own loop so that flash can be written: it parks
-// in RAM while core 0 erases, because a fetch from flash during an erase does
-// not return. Both live in RAM for the same reason.
-void ubiqos_keys_park_here(void);
-extern volatile bool ubiqos_keys_core1_running;
-
 #endif

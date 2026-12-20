@@ -75,6 +75,13 @@ nothing readable from it. So it happens in the filesystem server rather than
 in a system call, core 1 parks in a RAM loop first, and the new image is built
 in SRAM -- never in PSRAM, which shares the QMI bus with the flash.
 
+The last step is to put the memory timing back. The SDK leaves the flash and
+the PSRAM timed for the 150 MHz the chip boots at, whatever clock it has since
+been given, and at the Fruit Jam's 240 MHz that made about one PSRAM word in
+70,000 read with a bit wrong from the first `key set` until the next boot.
+Found on 20 December 2026, when sshd stopped a moment after a key was stored;
+`kernel/flashwrite.c` is now the one place that writes flash.
+
 The image is a whole sector, zeroed before the store is copied into it. Until
 23 September 2026 it was allocated at the size of the store and programmed as
 a sector, so the last hundred-odd bytes of every copy were whatever the heap

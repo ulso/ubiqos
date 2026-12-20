@@ -3,11 +3,10 @@
 #include "keystore.h"
 #include "crypto.h"
 #include "flashmod.h"
+#include "flashwrite.h"
 #include "tlsf.h"
 #include "critical.h"
 #include "hardware/flash.h"
-#include "hardware/sync.h"
-#include "pico/platform.h"
 #include "hardware/regs/addressmap.h"
 #include "pico/unique_id.h"
 
@@ -332,43 +331,6 @@ const uint8_t *ubiqos_keys_value(const char *name, uint32_t *len_out)
 
 // --- writing ----------------------------------------------------------------
 //
-// An erase takes tens of milliseconds, and for all of it the flash cannot be
-// read -- so no instruction may be fetched from it. The kernel is linked
-// copy_to_ram and runs from SRAM, which is most of the answer; the rest is
-// core 1, which runs kernel code too and parks in a loop of its own, in RAM,
-// while core 0 writes.
-
-static volatile bool park_wanted;
-static volatile bool parked;
-
-void __not_in_flash_func(ubiqos_keys_park_here)(void)
-{
-    if (!park_wanted) return;
-    parked = true;
-    while (park_wanted) tight_loop_contents();
-    parked = false;
-}
-
-// Set before core 1 is launched. A board whose second core never started has
-// nothing to park, and that is not a reason to refuse to store a key.
-volatile bool ubiqos_keys_core1_running;
-
-static bool park_core1(void)
-{
-    if (!ubiqos_keys_core1_running) return true;
-    park_wanted = true;
-    for (uint32_t spins = 0; spins < 5000000u; spins++)
-        if (parked) return true;
-    park_wanted = false;
-    return false;
-}
-
-static void release_core1(void)
-{
-    park_wanted = false;
-    while (parked) tight_loop_contents();
-}
-
 // A change to the key-file wrapping, for seal_and_write to put in the copy
 // it writes: 1 puts these in, 2 takes the wrapping out, 0 leaves it.
 static uint32_t pending_wrap;
@@ -391,16 +353,6 @@ static void drop_image(key_store_t *img)
 {
     memset(img, 0, KEYS_IMAGE_BYTES);
     ubiqos_tlsf_free(ubiqos_mem_pool, img);
-}
-
-// A NULL image erases and writes nothing back, which is how a store is
-// destroyed.
-static void __not_in_flash_func(do_write)(uint32_t offset, const uint8_t *data)
-{
-    const uint32_t st = save_and_disable_interrupts();
-    flash_range_erase(offset, FLASH_SECTOR_SIZE);
-    if (data) flash_range_program(offset, data, KEYS_IMAGE_BYTES);
-    restore_interrupts(st);
 }
 
 // Seal what is in SRAM and put it in the copy that is not live, so that the
@@ -440,10 +392,8 @@ static int32_t seal_and_write(void)
     const uint32_t offset = (UBIQOS_FLASH_KEYS_BASE - XIP_BASE) + which * FLASH_SECTOR_SIZE;
 
     int32_t rc = 0;
-    if (!park_core1()) rc = -3;
+    if (!ubiqos_flash_write_sector(offset, (const uint8_t *)img, KEYS_IMAGE_BYTES)) rc = -3;
     else {
-        do_write(offset, (const uint8_t *)img);
-        release_core1();
         const key_store_t *fresh = copy_at(which);
         if (copy_is_good(fresh) && fresh->seq == img->seq) live = fresh;
         else rc = -4;
@@ -507,10 +457,9 @@ int32_t ubiqos_keys_remove(const char *name)
 int32_t ubiqos_keys_destroy(void)
 {
     ubiqos_keys_lock();
-    if (!park_core1()) return -3;
-    do_write((UBIQOS_FLASH_KEYS_BASE - XIP_BASE), 0);
-    do_write((UBIQOS_FLASH_KEYS_BASE - XIP_BASE) + FLASH_SECTOR_SIZE, 0);
-    release_core1();
+    const uint32_t first = UBIQOS_FLASH_KEYS_BASE - XIP_BASE;
+    if (!ubiqos_flash_write_sector(first, 0, 0) ||
+        !ubiqos_flash_write_sector(first + FLASH_SECTOR_SIZE, 0, 0)) return -3;
     live = 0;
     return 0;
 }
@@ -541,10 +490,8 @@ int32_t ubiqos_keys_unlock(const uint8_t *pass, uint32_t plen)
 
         const uint32_t offset = UBIQOS_FLASH_KEYS_BASE - XIP_BASE;
         int32_t rc = 0;
-        if (!park_core1()) rc = -3;
+        if (!ubiqos_flash_write_sector(offset, (const uint8_t *)img, KEYS_IMAGE_BYTES)) rc = -3;
         else {
-            do_write(offset, (const uint8_t *)img);
-            release_core1();
             const key_store_t *w = copy_at(0);
             if (copy_is_good(w) && w->seq == 1) live = w;
             else rc = -4;

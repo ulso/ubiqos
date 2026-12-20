@@ -135,6 +135,7 @@ else()
         ${K}/fsserver.c
         ${FAMILY}/flash.c
         ${K}/keystore.c
+        ${K}/flashwrite.c
         ${K}/crypto.c)
     target_compile_definitions(ubiqos_stm32 PRIVATE UBIQOS_NODE=0)
 endif()

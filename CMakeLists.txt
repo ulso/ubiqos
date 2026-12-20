@@ -346,6 +346,7 @@ add_executable(os_kernel
     kernel/varfs.c
     kernel/memcmp.c
     kernel/keystore.c
+    kernel/flashwrite.c
     kernel/crypto.c
     kernel/main.c 
     kernel/tlsf.c

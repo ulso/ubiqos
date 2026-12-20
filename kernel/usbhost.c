@@ -12,7 +12,7 @@
 #include "chargen.h"
 #include "hardware/sync.h"
 #include "pico/multicore.h"
-#include "keystore.h"
+#include "flashwrite.h"
 #if UBIQOS_USB_NATIVE_HOST
 #include "hardware/structs/usb.h"
 #endif
@@ -225,7 +225,7 @@ static void core1_main(void)
         core1_beats++;
         core1_last_ms = tusb_time_millis_api();
 
-        ubiqos_keys_park_here();     // core 0 wants the flash to itself
+        ubiqos_flash_park_here();     // core 0 wants the flash to itself
         tuh_task();
         ubiqos_usbhost_repeat();
         ubiqos_usbhost_rearm();
@@ -235,7 +235,7 @@ static void core1_main(void)
 
 void ubiqos_usbhost_start_core1(void)
 {
-    ubiqos_keys_core1_running = true;
+    ubiqos_flash_core1_running = true;
     multicore_launch_core1(core1_main);
 }
 
