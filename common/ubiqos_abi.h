@@ -1200,7 +1200,8 @@ typedef struct {
     uint32_t waiting;        // bytes a read could have now
     uint32_t packets;        // since the open, and so for all of these
     uint32_t missed;         // did not come, or came damaged
-    uint32_t late;           // of those, not asked for: the frame was full
+    uint32_t empty;          // of those, came with nothing in them
+    uint32_t late;           // and not asked for: the frame was full
     uint32_t overruns;       // core 1's loop did not empty its packets in time
     uint32_t dropped;        // pairs the reader was too late for
     uint32_t restarts;       // times the stream had to be started again

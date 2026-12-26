@@ -16,9 +16,9 @@
 //    host stack, which would only try to poll it 64 bytes at a time.
 //
 // The samples go through eight packets of SRAM, which the frame interrupt
-// fills, into 256 kB of PSRAM, which core 1's ordinary loop fills and a
-// process on core 0 empties. A third of a second is what the reader may be
-// late by. Neither is taken before the first open, and both are kept after
+// fills, into 2 MB of PSRAM, which core 1's ordinary loop fills and a
+// process on core 0 empties. 2.7 seconds is what the reader may be late by:
+// a decoder behind it stops listening for a second or two while it decodes. Neither is taken before the first open, and both are kept after
 // it: core 1 may be holding either.
 //
 // Tuning is 64-byte HID reports, one out and one back, and what is in them is
@@ -48,7 +48,7 @@ extern tlsf_pool_t ubiqos_mem_pool, ubiqos_bulk_pool;
 #define IQ_FRAME_BYTES   768u           // 192 pairs of int16, what 1 ms is
 #define IQ_PACKET_MAX    1023u          // the most full speed allows
 #define IQ_SLOTS         8u
-#define IQ_RING_BYTES    (256u * 1024u) // a power of two
+#define IQ_RING_BYTES    (2048u * 1024u)    // a power of two
 #define IQ_WAKE_BYTES    4096u          // what a reader is woken for, 5 ms
 #define IQ_READ_MOST     8192u          // copied with interrupts off, so not more
 
@@ -154,8 +154,12 @@ void __no_inline_not_in_flash_func(ubiqos_iq_frame)(uint32_t began)
     if (used > IQ_LATEST_US) count.late++;
     else n = iso_in(PIO_USB_PIO_PORT(0), s);
 
-    if (n < 0) { count.missed++; missed_in_a_row++; }
-    else       { count.packets++; missed_in_a_row = 0; }
+    if (n > 0) { count.packets++; missed_in_a_row = 0; }
+    else {
+        if (n == 0) { count.empty++; n = -1; }
+        count.missed++;
+        missed_in_a_row++;
+    }
     s->len = (int16_t)n;
     __dmb();                             // the packet before the index
     slot_in++;
@@ -186,22 +190,22 @@ static void selected(tuh_xfer_t *xfer)
     selecting = false;
     if (xfer->daddr != dev_addr) return;
     bool const ok = xfer->result == XFER_RESULT_SUCCESS;
-    if (ok && xfer->user_data) {
+    if (ok) {
         missed_in_a_row = 0;
         frames_filled = frames_lost;
         __dmb();
         on = true;
-    } else if (!ok) {
+    } else {
         count.refused++;
         select_after_ms = tusb_time_millis_api() + 100u;
     }
 }
 
-static void select_alt(uint8_t alt)
+static void select_stream(void)
 {
     if (selecting || (int32_t)(tusb_time_millis_api() - select_after_ms) < 0) return;
     // False while another control transfer is out. The next pass asks again.
-    if (tuh_interface_set(dev_addr, itf_num, alt, selected, alt)) selecting = true;
+    if (tuh_interface_set(dev_addr, itf_num, itf_alt, selected, 0)) selecting = true;
 }
 
 void ubiqos_iq_task(void)
@@ -222,8 +226,12 @@ void ubiqos_iq_task(void)
     }
 
     if (dev_addr) {
-        if (want && !on) select_alt(itf_alt);
-        else if (!want && on) { on = false; select_alt(0); }
+        if (want && !on) select_stream();
+        // Closed, it is not asked any more, and that is all. Alternate 0 is how
+        // a sound card is told to be quiet, and this one takes it for good:
+        // after it, alternate 1 gives empty packets until the next bus reset.
+        // Not being asked for a while does it no harm. Measured 26 Dec 2026.
+        else if (!want && on) on = false;
         else if (on && missed_in_a_row > IQ_RESTART_AFTER) {
             on = false;                  // and the next pass switches it on again
             count.restarts++;
