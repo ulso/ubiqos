@@ -391,6 +391,14 @@ add_executable(os_kernel
     ${ubiqosUsbHcdSources}
 )
 
+# A FUNcube Dongle Pro+ on the USB host, as /dev/iq. It takes half the bus and
+# most of what core 1 has to give, so it is for the board whose core 1 does
+# nothing but USB, and for the clock it was measured at. See kernel/usbiq.c.
+if(UBIQOS_BOARD STREQUAL "fruit-jam" AND UBIQOS_SYS_MHZ EQUAL 240)
+    target_sources(os_kernel PRIVATE kernel/usbiq.c)
+    target_compile_definitions(os_kernel PRIVATE UBIQOS_FUNCUBE=1)
+endif()
+
 if(UBIQOS_NATIVE_USB STREQUAL "host")
     # UBIQOS_USB_NATIVE_HOST is what the kernel and tusb_config.h read. The
     # other is the SDK's: rp2040_usb.c does host-specific things under it, and

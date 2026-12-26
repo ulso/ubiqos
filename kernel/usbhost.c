@@ -13,6 +13,9 @@
 #include "hardware/sync.h"
 #include "pico/multicore.h"
 #include "flashwrite.h"
+#if UBIQOS_FUNCUBE
+#include "usbiq.h"
+#endif
 #if UBIQOS_USB_NATIVE_HOST
 #include "hardware/structs/usb.h"
 #endif
@@ -192,6 +195,19 @@ void ubiqos_usbhost_rearm(void);
 static volatile uint32_t core1_beats;
 static volatile uint32_t core1_last_ms;
 
+#if UBIQOS_FUNCUBE
+// The start of frame, from a timer of ours rather than PIO-USB's own, so that
+// the radio's packet can be taken in what is left of the frame.
+static bool __not_in_flash_func(frame_timer)(repeating_timer_t *t)
+{
+    (void)t;
+    uint32_t const began = timer_hw->timerawl;
+    pio_usb_host_frame();
+    ubiqos_iq_frame(began);
+    return true;
+}
+#endif
+
 static void core1_main(void)
 {
 #if !UBIQOS_USB_NATIVE_HOST
@@ -205,6 +221,9 @@ static void core1_main(void)
     static_assert(PIO_USB_DMA_TX_DEFAULT == 0,
                   "videorgb.c reserves DMA channel 0 for this");
 
+#if UBIQOS_FUNCUBE
+    cfg.skip_alarm_pool = true;
+#endif
     tuh_configure(CFG_TUH_RHPORT, TUH_CFGID_RPI_PIO_USB_CONFIGURATION, &cfg);
 #endif
     // The chip's own controller needs no configuring: its interrupt is taken
@@ -214,6 +233,10 @@ static void core1_main(void)
         ev_push(EV_LOG, LOG_INIT_FAIL, 0, 0);
         for (;;) tight_loop_contents();
     }
+#if UBIQOS_FUNCUBE
+    static repeating_timer_t frames;
+    alarm_pool_add_repeating_timer_us(alarm_pool_create(2, 1), -1000, frame_timer, NULL, &frames);
+#endif
     ev_push(EV_LOG, LOG_STARTED, 0, 0);
 
     for (;;) {
@@ -229,6 +252,9 @@ static void core1_main(void)
         tuh_task();
         ubiqos_usbhost_repeat();
         ubiqos_usbhost_rearm();
+#if UBIQOS_FUNCUBE
+        ubiqos_iq_task();
+#endif
         busy_wait_us(200);
     }
 }
@@ -734,6 +760,9 @@ void tuh_hid_mount_cb(uint8_t addr, uint8_t instance,
     // keyboard that presents two HID interfaces. One line at boot is cheap
     // against a hang that only shows up sometimes.
     ev_push(EV_LOG, LOG_ARMED, 0, 0);
+#if UBIQOS_FUNCUBE
+    ubiqos_iq_hid_mounted(addr, instance);
+#endif
 }
 
 void tuh_hid_umount_cb(uint8_t addr, uint8_t instance) {
@@ -1105,6 +1134,9 @@ void tuh_cdc_umount_cb(uint8_t idx) {
 
 void tuh_hid_report_received_cb(uint8_t addr, uint8_t instance,
                                 uint8_t const *report, uint16_t len) {
+#if UBIQOS_FUNCUBE
+    ubiqos_iq_hid_report(addr, instance, report, len);
+#endif
     // A report arriving is the proof that recovery worked, so the budget is
     // refilled here rather than counted down to nothing. A keyboard that keeps
     // coming back is never rationed; only one that never answers runs out.

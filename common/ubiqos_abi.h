@@ -1189,6 +1189,32 @@ typedef struct {
 // and every other device on it along.
 #define UBIQOS_SS_ACM_RESET 0x0601u    // setstat, no data
 
+// --- /dev/iq, a FUNcube Dongle Pro+ on the USB host ------------------------
+//
+// Reading gives the radio's samples: int16 I, int16 Q, 192,000 pairs a second.
+// Only one process can have it open, and opening fails when no dongle is
+// plugged in. Time is kept: a packet that was lost is silence of its length.
+typedef struct {
+    uint32_t attached;       // 1 while the dongle is there
+    uint32_t streaming;      // 1 while it is sending
+    uint32_t waiting;        // bytes a read could have now
+    uint32_t packets;        // since the open, and so for all of these
+    uint32_t missed;         // did not come, or came damaged
+    uint32_t late;           // of those, not asked for: the frame was full
+    uint32_t overruns;       // core 1's loop did not empty its packets in time
+    uint32_t dropped;        // pairs the reader was too late for
+    uint32_t restarts;       // times the stream had to be started again
+    uint32_t refused;        // times the dongle would not start it
+    uint32_t other_us_max;   // the most the rest of the bus used of a frame
+    uint32_t frame_us_max;   // and the most of a frame that was used in all
+} ubiqos_iq_status_t;
+#define UBIQOS_SS_IQ_STATUS 0x0620u    // getstat -> ubiqos_iq_status_t
+
+// The dongle is tuned with 64-byte HID reports, one out and one back.
+// setstat sends one, and is -1 while the last is still on its way; getstat
+// takes the answer, and is -1 until there is one.
+#define UBIQOS_SS_IQ_REPORT 0x0621u    // uint8_t[64]
+
 #define UBIQOS_GPIO_FALL 1u
 #define UBIQOS_GPIO_RISE 2u
 

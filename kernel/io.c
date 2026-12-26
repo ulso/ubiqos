@@ -7,6 +7,9 @@
 #include "hardware/gpio.h"
 #endif
 #include "usbdev.h"
+#if UBIQOS_FUNCUBE
+#include "usbiq.h"
+#endif
 
 void ubiqos_print(const char *s);
 void ubiqos_print_u32(uint32_t v);
@@ -366,6 +369,17 @@ static bool name_eq_ci(const char *a, const char *b) {
     }
 }
 
+static void register_builtin(const char *nm, const ubiqos_driver_t *driver) {
+    ubiqos_device_t *n = &devices[device_count++];
+    // NUL-filled, as a descriptor's name arrives: the lookup compares C strings,
+    // and a name padded with spaces would never match what anyone types.
+    int k = 0;
+    while (nm[k]) { n->name[k] = nm[k]; k++; }
+    while (k < UBIQOS_NAME_LEN) n->name[k++] = 0;
+    n->driver = driver;
+    n->foreground = -1;
+}
+
 void ubiqos_io_init(void) {
     driver_count = 0;
     drivers[driver_count++] = &driver_usb;
@@ -373,6 +387,9 @@ void ubiqos_io_init(void) {
     drivers[driver_count++] = &driver_console;
     drivers[driver_count++] = &driver_acm;
     drivers[driver_count++] = &driver_null;
+#if UBIQOS_FUNCUBE
+    drivers[driver_count++] = &ubiqos_iq_driver;
+#endif
 #if UBIQOS_CHIP_STM32
     // The serial console's driver is part of the port there -- see
     // port/stm32/common/console.c -- and not a module.
@@ -395,16 +412,12 @@ void ubiqos_io_init(void) {
     // null needs no descriptor. A descriptor says which pins, which speed and
     // which driver; this one has no hardware to describe, and a data module
     // holding nothing but its own name would be ceremony rather than
-    // configuration. So it is registered here, and it is the only one.
-    ubiqos_device_t *n = &devices[device_count++];
-    const char *nm = "null";
-    // NUL-filled, as a descriptor's name arrives: the lookup compares C strings,
-    // and a name padded with spaces would never match what anyone types.
-    int k = 0;
-    while (nm[k]) { n->name[k] = nm[k]; k++; }
-    while (k < 12) n->name[k++] = 0;
-    n->driver = &driver_null;
-    n->foreground = -1;
+    // configuration. So it is registered here, and so is the radio, which is
+    // whatever is plugged into the USB host.
+    register_builtin("null", &driver_null);
+#if UBIQOS_FUNCUBE
+    register_builtin("iq", &ubiqos_iq_driver);
+#endif
 
     ubiqos_print("I/O manager ready, awaiting device descriptors\n");
 }
