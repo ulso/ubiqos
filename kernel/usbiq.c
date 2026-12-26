@@ -229,8 +229,10 @@ void ubiqos_iq_task(void)
         if (want && !on) select_stream();
         // Closed, it is not asked any more, and that is all. Alternate 0 is how
         // a sound card is told to be quiet, and this one takes it for good:
-        // after it, alternate 1 gives empty packets until the next bus reset.
-        // Not being asked for a while does it no harm. Measured 26 Dec 2026.
+        // after it, alternate 1 gives empty packets, 42 times out of 42, until
+        // the dongle loses its power -- a bus reset is not enough, and a reset
+        // of this chip that leaves the port powered is only that. Not being
+        // asked for a while does it no harm. Measured 26 Dec 2026.
         else if (!want && on) on = false;
         else if (on && missed_in_a_row > IQ_RESTART_AFTER) {
             on = false;                  // and the next pass switches it on again
